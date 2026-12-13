@@ -86,8 +86,29 @@ type AssetCompiler struct {
 	// does not declare a gs-key="..." attribute for identity-safe DOM morphing.
 	RequireForeachKeys bool
 	// RequireRouteTargets fails compilation when a named gs-route="target" attribute
-	// has no matching gs-route-target="target" in the compiled page.
+	// has no matching gs-route-target="target" in the compiled templates or KnownRouteTargets.
 	RequireRouteTargets bool
+	// KnownRouteTargets lists gs-route-target names declared across layouts/components.
+	KnownRouteTargets map[string]bool
+}
+
+// WithRouteTargets declares additional gs-route-target names on the compiler
+// and returns the receiver for chaining.
+func (c *AssetCompiler) WithRouteTargets(names ...string) *AssetCompiler {
+	for _, n := range names {
+		c.RegisterRouteTarget(n)
+	}
+	return c
+}
+
+// RegisterRouteTarget declares a single gs-route-target name on the compiler.
+func (c *AssetCompiler) RegisterRouteTarget(name string) {
+	if c.KnownRouteTargets == nil {
+		c.KnownRouteTargets = make(map[string]bool)
+	}
+	if name != "" {
+		c.KnownRouteTargets[name] = true
+	}
 }
 
 // WithFilterNames declares additional app-registered filter names on the compiler
@@ -135,9 +156,11 @@ func (c *AssetCompiler) LoadFilterManifest(path string) error {
 // An optional publicAssetsPath can be provided; if omitted, it defaults to "public/assets".
 func NewAssetCompiler(componentsPath, outputPath string, publicAssetsPath ...string) *AssetCompiler {
 	c := &AssetCompiler{
-		ComponentsPath:   componentsPath,
-		OutputPath:       outputPath,
-		PublicAssetsPath: "public/assets",
+		ComponentsPath:      componentsPath,
+		OutputPath:          outputPath,
+		PublicAssetsPath:    "public/assets",
+		RequireForeachKeys:  true,
+		RequireRouteTargets: true,
 	}
 	if len(publicAssetsPath) > 0 && publicAssetsPath[0] != "" {
 		c.PublicAssetsPath = publicAssetsPath[0]
@@ -172,6 +195,10 @@ func (c *AssetCompiler) Run() error {
 	if err != nil {
 		return fmt.Errorf("cannot scan components directory: %w", err)
 	}
+
+	// Pre-scan all component and parent template HTML files for declared gs-route-target names
+	// so cross-component/layout named targets validate without false positives.
+	c.collectRouteTargets(entries)
 
 	var registrations strings.Builder
 	needsFmt := false
@@ -669,6 +696,11 @@ func (c *AssetCompiler) validateGlideContracts(componentName, html string) error
 
 	if c.RequireRouteTargets {
 		targets := make(map[string]bool)
+		for k, v := range c.KnownRouteTargets {
+			if v {
+				targets[k] = true
+			}
+		}
 		for _, m := range gsRouteTargetNamedRegex.FindAllStringSubmatch(html, -1) {
 			if len(m) > 1 && m[1] != "" {
 				targets[m[1]] = true
@@ -683,6 +715,37 @@ func (c *AssetCompiler) validateGlideContracts(componentName, html string) error
 	}
 
 	return nil
+}
+
+func (c *AssetCompiler) collectRouteTargets(entries []os.DirEntry) {
+	scanFile := func(path string) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return
+		}
+		for _, m := range gsRouteTargetNamedRegex.FindAllStringSubmatch(string(raw), -1) {
+			if len(m) > 1 && m[1] != "" {
+				c.RegisterRouteTarget(m[1])
+			}
+		}
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			scanFile(filepath.Join(c.ComponentsPath, entry.Name(), entry.Name()+".html"))
+		}
+	}
+	// Also scan sibling layout directories (e.g. templates/layouts/*.html) if present.
+	parentDir := filepath.Dir(c.ComponentsPath)
+	for _, sub := range []string{"layouts", "pages"} {
+		subDir := filepath.Join(parentDir, sub)
+		if subEntries, err := os.ReadDir(subDir); err == nil {
+			for _, se := range subEntries {
+				if !se.IsDir() && strings.HasSuffix(se.Name(), ".html") {
+					scanFile(filepath.Join(subDir, se.Name()))
+				}
+			}
+		}
+	}
 }
 
 func (c *AssetCompiler) compileDirective(dirStr string, sb *strings.Builder, needsFmt *bool) error {

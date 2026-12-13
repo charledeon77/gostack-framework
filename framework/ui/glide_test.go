@@ -73,7 +73,7 @@ func TestGlide_SEC43_RouterOKAndOriginGuard(t *testing.T) {
 	}
 
 	// 3. Handle 404 explicitly and shield 500 from morphing
-	if !strings.Contains(GlideJS, "res.status === 404") {
+	if !strings.Contains(GlideJS, "status === 404") {
 		t.Errorf("Expected Glide router navigate() to handle 404 status")
 	}
 	if !strings.Contains(GlideJS, "Navigation failed with HTTP") {
@@ -121,6 +121,9 @@ func TestGlide_RouterUpgrades(t *testing.T) {
 		"text/html",
 		"parsed.protocol === 'http:' || parsed.protocol === 'https:'",
 		"getAttribute('gs-route') === 'off'",
+		"timedOut = true",
+		"unsubscribe",
+		"targetName",
 	}
 	for _, tok := range requiredTokens {
 		if !strings.Contains(GlideJS, tok) {

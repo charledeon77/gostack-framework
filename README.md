@@ -321,7 +321,7 @@ GoStack was designed with a simple belief: **building web apps should feel like 
 
 ## 🛡️ Production Ready Assurance
 
-Over a rigorous release cadence (*culminating in current version **`v1.0.32`** released 13 December 2026*), **GoStack** has matured into an enterprise-grade, hardened, and battle-tested fullstack framework.
+Over a rigorous release cadence (*culminating in current version **`v1.0.33`** released 13 December 2026*), **GoStack** has matured into an enterprise-grade, hardened, and battle-tested fullstack framework.
 
 Below is an overview of GoStack's production architecture, security engineering, and extension ecosystem.
 
@@ -338,7 +338,7 @@ Every major framework layer is co-developed, branded, and unified via the dynami
 GoStack features an extensive, defense-in-depth security and stability foundation (*detailed in* **`CHANGELOG.md`**):
 
 *   **Default-On Glide Router, Keyed Morphing & `netip` Proxy Trust (`v1.0.32`)**:
-    *   **Glide SPA Router Upgrades**: Default-on `http:`/`https:` same-origin link interception (`gs-ignore` and `<body gs-route="off">` opt-outs, non-HTML download guard), full URL + scroll restoration with 10-page cache (`no-store` respected), `AbortController` cancellation + 10s timeout + 150ms `aria-busy` progress bar, `>= 400` HTML error swapping + 1 auto-retry, keyed DOM morphing (`gs-key`), named `gs-route` targets, same-origin redirect handling, and Speculation Rules + 50ms hover/touch prefetching.
+    *   **Glide SPA Router Upgrades**: Default-on `http:`/`https:` same-origin link interception (`gs-ignore` and `<body gs-route="off">` opt-outs, non-HTML download guard), full URL + target + scroll restoration with 10-page cache (`no-store` respected), `AbortController` cancellation + 10s timeout error UI + 150ms `aria-busy` progress bar, `>= 400` HTML error swapping + 1 auto-retry, keyed DOM morphing (`gs-key`) with focus/input preservation, named `gs-route` targets, same-origin redirect handling, and Speculation Rules + 50ms hover/touch prefetching (never change state on `GET` links).
     *   **Tempose Contract Guards**: Optional `RequireForeachKeys` and `RequireRouteTargets` compile-time checks on `AssetCompiler`.
     *   **Loopback-First `net/netip` Throttle**: `throttle.go` defaults `trustedProxies` to `127.0.0.0/8` and `::1/128` using `netip.Prefix`, walks `X-Forwarded-For` right-to-left, and logs a one-time warning on untrusted forwarded headers.
 *   **Postgres Queue Dialect, Embedded i18n, CORS & CLI Upgrade (`v1.0.31`)**:

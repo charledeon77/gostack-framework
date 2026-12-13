@@ -73,7 +73,7 @@ func TestAssetCompiler_CompileHTMLDirectives(t *testing.T) {
 
 	// Test @foreach compilation
 	foreachHTML := `@foreach(.posts as post)
-  <p>{{ post.Title }}</p>
+  <p gs-key="{{ post.Title }}">{{ post.Title }}</p>
 @endforeach`
 	compiledForeach, _, err := c.compileHTML("test", foreachHTML)
 	if err != nil {
@@ -448,7 +448,7 @@ func TestCompiler_TransAndDirectivesCombined(t *testing.T) {
 <p>{{ transChoice("items", 3) }}</p>
 @endif
 @foreach(.Items as item)
-<li>{{ .Name }}</li>
+<li gs-key="item-{{ .Name }}">{{ .Name }}</li>
 @endforeach`
 
 	htmlPath := filepath.Join(compDir, "greeting.html")
@@ -1408,8 +1408,9 @@ func TestGeneratedComponents_UpToDate(t *testing.T) {
 
 func TestCompiler_GlideContracts_KeyAndTarget(t *testing.T) {
 	c := NewAssetCompiler(t.TempDir(), t.TempDir())
-	c.RequireForeachKeys = true
-	c.RequireRouteTargets = true
+	if !c.RequireForeachKeys || !c.RequireRouteTargets {
+		t.Fatal("expected RequireForeachKeys and RequireRouteTargets to default to true")
+	}
 
 	// 1. @foreach without gs-key fails when RequireForeachKeys is enabled
 	if _, _, err := c.compileHTML("inbox", `@foreach(.Messages as msg)<div>{{ msg.Subject }}</div>@endforeach`); err == nil || !strings.Contains(err.Error(), "gs-key") {
@@ -1429,5 +1430,19 @@ func TestCompiler_GlideContracts_KeyAndTarget(t *testing.T) {
 	// 4. gs-route="pane" with matching gs-route-target="pane" compiles cleanly
 	if _, _, err := c.compileHTML("nav", `<a href="/sent" gs-route="pane">Sent</a><div gs-route-target="pane"></div>`); err != nil {
 		t.Fatalf("expected matched gs-route target to compile cleanly, got: %v", err)
+	}
+
+	// 5. Cross-component / layout target resolution via Run()
+	dir := t.TempDir()
+	compDir := filepath.Join(dir, "components")
+	layoutDir := filepath.Join(dir, "layouts")
+	_ = os.MkdirAll(filepath.Join(compDir, "sidebar"), 0755)
+	_ = os.MkdirAll(layoutDir, 0755)
+	_ = os.WriteFile(filepath.Join(layoutDir, "app.html"), []byte(`<main gs-route-target="main-pane"></main>`), 0644)
+	_ = os.WriteFile(filepath.Join(compDir, "sidebar", "sidebar.html"), []byte(`<a href="/inbox" gs-route="main-pane">Inbox</a>`), 0644)
+
+	crossCompiler := NewAssetCompiler(compDir, t.TempDir(), filepath.Join(t.TempDir(), "public"))
+	if err := crossCompiler.Run(); err != nil {
+		t.Fatalf("expected cross-component gs-route-target in layouts/ to pass Run(), got: %v", err)
 	}
 }

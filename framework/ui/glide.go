@@ -1796,6 +1796,8 @@ const GlideJS = `
         }
 
         if (oldNode.nodeType === 1) {
+            const activeEl = oldNode.ownerDocument.activeElement;
+
             // Morph attributes
             Array.from(oldNode.attributes).forEach(function(attr) {
                 if (!newNode.hasAttribute(attr.name)) {
@@ -1807,6 +1809,22 @@ const GlideJS = `
                     oldNode.setAttribute(attr.name, attr.value);
                 }
             });
+
+            // Sync live form control properties when not actively focused
+            if (oldNode !== activeEl) {
+                const tag = oldNode.tagName;
+                if (tag === 'INPUT' || tag === 'TEXTAREA') {
+                    if (oldNode.type === 'checkbox' || oldNode.type === 'radio') {
+                        oldNode.checked = newNode.hasAttribute('checked');
+                    } else if (newNode.hasAttribute('value') && oldNode.value !== newNode.getAttribute('value')) {
+                        oldNode.value = newNode.getAttribute('value');
+                    } else if (tag === 'TEXTAREA' && oldNode.value !== newNode.textContent) {
+                        oldNode.value = newNode.textContent;
+                    }
+                } else if (tag === 'OPTION') {
+                    oldNode.selected = newNode.hasAttribute('selected');
+                }
+            }
 
             // Reconcile children by gs-key first, then position
             const oldChildren = Array.from(oldNode.childNodes);
@@ -1855,13 +1873,15 @@ const GlideJS = `
                 }
             });
 
-            Array.from(oldNode.childNodes).forEach(function(child) {
-                if (!usedOld.has(child) && !Array.from(newChildren).some(function(_, idx) { return oldNode.childNodes[idx] === child; })) {
-                    // Remove trailing unmatched nodes beyond newChildren.length
+            // Remove any old children that were not matched/reused
+            oldChildren.forEach(function(child) {
+                if (!usedOld.has(child) && child.parentNode === oldNode) {
+                    destroyNode(child);
                 }
             });
-            while (oldNode.childNodes.length > newChildren.length) {
-                destroyNode(oldNode.childNodes[oldNode.childNodes.length - 1]);
+
+            if (activeEl && activeEl.isConnected && oldNode.ownerDocument.activeElement !== activeEl && typeof activeEl.focus === 'function') {
+                try { activeEl.focus({ preventScroll: true }); } catch(_) {}
             }
         }
     }
@@ -1880,7 +1900,7 @@ const GlideJS = `
         }
 
         if (push) {
-            history.pushState({ scrollX: 0, scrollY: 0 }, '', finalUrl);
+            history.pushState({ scrollX: 0, scrollY: 0, targetName: targetName || '' }, '', finalUrl);
             window.scrollTo(0, 0);
         } else if (restoreState && typeof restoreState.scrollY === 'number') {
             window.scrollTo(restoreState.scrollX || 0, restoreState.scrollY || 0);
@@ -1927,7 +1947,7 @@ const GlideJS = `
 
         if (push) {
             const currentFull = window.location.pathname + window.location.search + window.location.hash;
-            history.replaceState({ scrollX: window.scrollX, scrollY: window.scrollY }, '', currentFull);
+            history.replaceState({ scrollX: window.scrollX, scrollY: window.scrollY, targetName: targetName }, '', currentFull);
         }
 
         if (activeNavController) {
@@ -1937,8 +1957,12 @@ const GlideJS = `
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
         activeNavController = controller;
 
+        let timedOut = false;
         const timeoutMs = getNavTimeoutMs();
-        const timeoutTimer = controller ? setTimeout(function() { controller.abort(); }, timeoutMs) : null;
+        const timeoutTimer = controller ? setTimeout(function() {
+            timedOut = true;
+            controller.abort();
+        }, timeoutMs) : null;
 
         const targetEl = resolveRouteTarget(document, targetName);
         let busyActive = false;
@@ -1974,7 +1998,21 @@ const GlideJS = `
 
         const prefetched = prefetchCache.get(fullTargetUrl);
         const fetchPromise = prefetched
-            ? Promise.resolve({ ok: true, status: 200, redirected: false, url: targetUrl.href, headers: { get: function() { return 'text/html'; } }, text: function() { return Promise.resolve(prefetched); } })
+            ? Promise.resolve({
+                ok: true,
+                status: 200,
+                redirected: prefetched.redirected,
+                url: prefetched.finalUrl || targetUrl.href,
+                headers: {
+                    get: function(name) {
+                        const lower = (name || '').toLowerCase();
+                        if (lower === 'content-type') return prefetched.contentType || '';
+                        if (lower === 'cache-control') return prefetched.cacheControl || '';
+                        return '';
+                    }
+                },
+                text: function() { return Promise.resolve(prefetched.html); }
+            })
             : fetchWithRetry(fullTargetUrl, controller ? controller.signal : undefined, 1);
 
         fetchPromise
@@ -2004,11 +2042,7 @@ const GlideJS = `
                             return null;
                         });
                     }
-                    if (res.status === 404) {
-                        renderNavigationError(resolveRouteTarget(document, targetName), 404, finalPath, targetName, push);
-                    } else {
-                        renderNavigationError(resolveRouteTarget(document, targetName), res.status, finalPath, targetName, push);
-                    }
+                    renderNavigationError(resolveRouteTarget(document, targetName), res.status, finalPath, targetName, push);
                     document.dispatchEvent(new CustomEvent('glide:navigate-error', {
                         bubbles: true,
                         detail: { url: finalPath, status: res.status }
@@ -2030,8 +2064,9 @@ const GlideJS = `
                 });
             })
             .then(function(payload) {
+                if (navId !== activeNavId) return;
                 cleanup();
-                if (!payload || !payload.html || navId !== activeNavId) return;
+                if (!payload || !payload.html) return;
                 if (!payload.noStore) {
                     cacheSetBounded(pageCache, payload.finalPath, { html: payload.html }, PAGE_CACHE_MAX);
                 }
@@ -2042,13 +2077,15 @@ const GlideJS = `
                 }));
             })
             .catch(function(err) {
+                if (navId !== activeNavId) return;
                 cleanup();
-                if (err && err.name === 'AbortError') return;
+                if (err && err.name === 'AbortError' && !timedOut) return;
+                const status = timedOut ? 408 : 0;
                 console.error('[Glide Router] Navigation error:', err);
-                renderNavigationError(resolveRouteTarget(document, targetName), 0, fullTargetUrl, targetName, push);
+                renderNavigationError(resolveRouteTarget(document, targetName), status, fullTargetUrl, targetName, push);
                 document.dispatchEvent(new CustomEvent('glide:navigate-error', {
                     bubbles: true,
-                    detail: { url: fullTargetUrl, error: err }
+                    detail: { url: fullTargetUrl, status: status, error: err }
                 }));
             });
     }
@@ -2082,12 +2119,15 @@ const GlideJS = `
 
     window.addEventListener('popstate', function(e) {
         const full = window.location.pathname + window.location.search + window.location.hash;
-        navigate(full, false, e.state || null, '');
+        const targetName = (e.state && e.state.targetName) ? e.state.targetName : '';
+        navigate(full, false, e.state || null, targetName);
     });
 
     // ── Prefetching (Speculation Rules + 50ms hover / touchstart) ────────────
     (function initPrefetch() {
         if (navigator.connection && navigator.connection.saveData) return;
+
+        const unsafeActionSelector = '[gs-ignore], [download], [href*="logout"], [href*="signout"], [href*="unsubscribe"], [href*="verify"], [href*="confirm"], [href*="reset"], [href*="delete"], [href*="activate"]';
 
         if (typeof HTMLScriptElement !== 'undefined' && typeof HTMLScriptElement.supports === 'function' && HTMLScriptElement.supports('speculationrules')) {
             const spec = document.createElement('script');
@@ -2097,7 +2137,7 @@ const GlideJS = `
                     where: {
                         and: [
                             { href_matches: '/*' },
-                            { not: { selector_matches: '[gs-ignore], [download], [href*="logout"], [href*="signout"]' } }
+                            { not: { selector_matches: unsafeActionSelector } }
                         ]
                     },
                     eagerness: 'moderate'
@@ -2108,6 +2148,7 @@ const GlideJS = `
 
         function doPrefetch(link) {
             if (!shouldInterceptLink(link, null)) return;
+            if (link.matches && link.matches(unsafeActionSelector)) return;
             const href = link.getAttribute('href');
             try {
                 const full = fullURLPath(new URL(href, window.location.href));
@@ -2119,10 +2160,18 @@ const GlideJS = `
                         if (ct && ct.indexOf('text/html') === -1 && ct.indexOf('application/xhtml+xml') === -1) return null;
                         const cc = r.headers ? (r.headers.get('Cache-Control') || '').toLowerCase() : '';
                         if (cc.indexOf('no-store') !== -1) return null;
-                        return r.text();
+                        return r.text().then(function(html) {
+                            return {
+                                html: html,
+                                contentType: ct,
+                                cacheControl: cc,
+                                finalUrl: r.url || full,
+                                redirected: !!r.redirected
+                            };
+                        });
                     })
-                    .then(function(html) {
-                        if (html) cacheSetBounded(prefetchCache, full, html, PREFETCH_CACHE_MAX);
+                    .then(function(entry) {
+                        if (entry && entry.html) cacheSetBounded(prefetchCache, full, entry, PREFETCH_CACHE_MAX);
                     })
                     .catch(function() {});
             } catch(_) {}

@@ -726,6 +726,6 @@ to {
 		return nil
 	})
 
-	ui.RegisterAssetURLs("/assets/css/gostack.css?v=3cd2a51f", "/assets/js/gostack.js?v=13bb6d7f")
+	ui.RegisterAssetURLs("/assets/css/gostack.css?v=3cd2a51f", "/assets/js/gostack.js?v=5affbbe5")
 
 }
