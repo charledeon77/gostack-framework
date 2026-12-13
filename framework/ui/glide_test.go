@@ -104,3 +104,28 @@ func TestGlide_EnhanceDirective(t *testing.T) {
 	}
 }
 
+func TestGlide_RouterUpgrades(t *testing.T) {
+	requiredTokens := []string{
+		"window.location.pathname + window.location.search + window.location.hash",
+		"aria-busy",
+		"AbortController",
+		"glide:navigate-start",
+		"glide:navigate-end",
+		"glide:navigate-error",
+		"gs-key",
+		"gs-ignore",
+		"[gs-route-target=\"",
+		"speculationrules",
+		"saveData",
+		"no-store",
+		"text/html",
+		"parsed.protocol === 'http:' || parsed.protocol === 'https:'",
+		"getAttribute('gs-route') === 'off'",
+	}
+	for _, tok := range requiredTokens {
+		if !strings.Contains(GlideJS, tok) {
+			t.Errorf("expected GlideJS to contain %q", tok)
+		}
+	}
+}
+

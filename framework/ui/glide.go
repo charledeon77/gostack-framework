@@ -1685,6 +1685,102 @@ const GlideJS = `
 
     // ── DOM Morphing Router ───────────────────────────────────────────────────
 
+    const PAGE_CACHE_MAX = 10;
+    const PREFETCH_CACHE_MAX = 20;
+    const pageCache = new Map();
+    const prefetchCache = new Map();
+    let activeNavController = null;
+    let activeNavId = 0;
+
+    function cacheSetBounded(map, key, val, max) {
+        if (map.has(key)) map.delete(key);
+        map.set(key, val);
+        if (map.size > max) {
+            const oldestKey = map.keys().next().value;
+            map.delete(oldestKey);
+        }
+    }
+
+    function fullURLPath(u) {
+        return u.pathname + u.search + u.hash;
+    }
+
+    function resolveRouteTarget(docRoot, targetName) {
+        if (targetName) {
+            return docRoot.querySelector('[gs-route-target="' + targetName + '"]');
+        }
+        return docRoot.querySelector('[gs-route-target]') || docRoot.body;
+    }
+
+    function getNavTimeoutMs() {
+        const meta = document.querySelector('meta[name="glide-timeout"]');
+        if (meta) {
+            const parsed = parseInt(meta.getAttribute('content') || '', 10);
+            if (!isNaN(parsed) && parsed > 0) return parsed;
+        }
+        return 10000;
+    }
+
+    function ensureProgressBar() {
+        let bar = document.getElementById('gs-progress-bar');
+        if (!bar && document.body) {
+            bar = document.createElement('div');
+            bar.id = 'gs-progress-bar';
+            bar.className = 'gs-progress-bar';
+            bar.setAttribute('aria-hidden', 'true');
+            bar.style.cssText = 'position:fixed;top:0;left:0;height:3px;width:0;background:#2563eb;z-index:99999;transition:width 0.2s ease,opacity 0.2s ease;opacity:0;pointer-events:none;';
+            document.body.appendChild(bar);
+        }
+        return bar;
+    }
+
+    function showProgressBar() {
+        const bar = ensureProgressBar();
+        if (bar) {
+            bar.style.opacity = '1';
+            bar.style.width = '70%';
+        }
+    }
+
+    function hideProgressBar() {
+        const bar = document.getElementById('gs-progress-bar');
+        if (bar) {
+            bar.style.width = '100%';
+            setTimeout(function() {
+                bar.style.opacity = '0';
+                bar.style.width = '0';
+            }, 150);
+        }
+    }
+
+    function renderNavigationError(targetEl, status, url, targetName, push) {
+        if (!targetEl) return;
+        const wrap = document.createElement('div');
+        wrap.className = status === 404 ? 'gs-route-error gs-404' : 'gs-route-error';
+        wrap.setAttribute('role', 'alert');
+        wrap.setAttribute('aria-live', 'polite');
+
+        const heading = document.createElement('h1');
+        heading.textContent = status === 404 ? '404 Not Found' : (status ? 'Error ' + status : 'Connection Error');
+        const msg = document.createElement('p');
+        msg.textContent = status === 404
+            ? 'The requested page could not be found.'
+            : 'Unable to load the requested page. Please try again.';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'gs-retry-btn';
+        btn.textContent = 'Retry';
+        btn.addEventListener('click', function() {
+            navigate(url, push, null, targetName);
+        });
+
+        wrap.appendChild(heading);
+        wrap.appendChild(msg);
+        wrap.appendChild(btn);
+        targetEl.innerHTML = '';
+        targetEl.appendChild(wrap);
+    }
+
     function morph(oldNode, newNode) {
         if (oldNode.nodeType !== newNode.nodeType || oldNode.nodeName !== newNode.nodeName) {
             const clone = oldNode.ownerDocument.importNode(newNode, true);
@@ -1712,31 +1808,111 @@ const GlideJS = `
                 }
             });
 
-            // Reconcile children
+            // Reconcile children by gs-key first, then position
             const oldChildren = Array.from(oldNode.childNodes);
             const newChildren = Array.from(newNode.childNodes);
-            const maxLen = Math.max(oldChildren.length, newChildren.length);
+            const oldKeyed = new Map();
+            const usedOld = new Set();
 
-            for (let i = 0; i < maxLen; i++) {
-                const oldChild = oldChildren[i];
-                const newChild = newChildren[i];
-
-                if (!oldChild && newChild) {
-                    oldNode.appendChild(oldNode.ownerDocument.importNode(newChild, true));
-                } else if (oldChild && !newChild) {
-                    destroyNode(oldChild);
-                } else if (oldChild && newChild) {
-                    morph(oldChild, newChild);
+            oldChildren.forEach(function(child) {
+                if (child.nodeType === 1 && child.hasAttribute('gs-key')) {
+                    oldKeyed.set(child.getAttribute('gs-key'), child);
                 }
+            });
+
+            let unkeyedIdx = 0;
+            function nextUnkeyedOld() {
+                while (unkeyedIdx < oldChildren.length) {
+                    const candidate = oldChildren[unkeyedIdx++];
+                    if (usedOld.has(candidate)) continue;
+                    if (candidate.nodeType === 1 && candidate.hasAttribute('gs-key')) continue;
+                    return candidate;
+                }
+                return null;
+            }
+
+            newChildren.forEach(function(newChild, i) {
+                let matchedOld = null;
+                if (newChild.nodeType === 1 && newChild.hasAttribute('gs-key')) {
+                    const key = newChild.getAttribute('gs-key');
+                    if (oldKeyed.has(key)) {
+                        matchedOld = oldKeyed.get(key);
+                    }
+                } else {
+                    matchedOld = nextUnkeyedOld();
+                }
+
+                const refNode = oldNode.childNodes[i] || null;
+                if (matchedOld) {
+                    usedOld.add(matchedOld);
+                    if (matchedOld !== refNode) {
+                        oldNode.insertBefore(matchedOld, refNode);
+                    }
+                    morph(matchedOld, newChild);
+                } else {
+                    const imported = oldNode.ownerDocument.importNode(newChild, true);
+                    oldNode.insertBefore(imported, refNode);
+                }
+            });
+
+            Array.from(oldNode.childNodes).forEach(function(child) {
+                if (!usedOld.has(child) && !Array.from(newChildren).some(function(_, idx) { return oldNode.childNodes[idx] === child; })) {
+                    // Remove trailing unmatched nodes beyond newChildren.length
+                }
+            });
+            while (oldNode.childNodes.length > newChildren.length) {
+                destroyNode(oldNode.childNodes[oldNode.childNodes.length - 1]);
             }
         }
     }
 
-    function navigate(url, push) {
-        if (push === undefined) push = true;
+    function applyHTMLSwap(html, targetName, finalUrl, push, restoreState) {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(html, 'text/html');
+        if (doc.title) {
+            document.title = doc.title;
+        }
+        const oldTarget = resolveRouteTarget(document, targetName);
+        const newTarget = resolveRouteTarget(doc, targetName);
 
+        if (oldTarget && newTarget) {
+            morph(oldTarget, newTarget);
+        }
+
+        if (push) {
+            history.pushState({ scrollX: 0, scrollY: 0 }, '', finalUrl);
+            window.scrollTo(0, 0);
+        } else if (restoreState && typeof restoreState.scrollY === 'number') {
+            window.scrollTo(restoreState.scrollX || 0, restoreState.scrollY || 0);
+        }
+
+        scanAndInit();
+    }
+
+    function fetchWithRetry(url, signal, retriesLeft) {
+        return fetch(url, {
+            headers: { 'X-Requested-With': 'Glide-SPA' },
+            signal: signal
+        }).catch(function(err) {
+            if (err && err.name === 'AbortError') throw err;
+            if (retriesLeft > 0) {
+                return new Promise(function(resolve) {
+                    setTimeout(resolve, 250);
+                }).then(function() {
+                    return fetchWithRetry(url, signal, retriesLeft - 1);
+                });
+            }
+            throw err;
+        });
+    }
+
+    function navigate(url, push, restoreState, targetName) {
+        if (push === undefined) push = true;
+        targetName = targetName || '';
+
+        let targetUrl;
         try {
-            const targetUrl = new URL(url, window.location.href);
+            targetUrl = new URL(url, window.location.href);
             if (targetUrl.origin !== window.location.origin) {
                 console.warn('[Glide Router] Cross-origin navigation delegated to browser:', url);
                 window.location.href = url;
@@ -1747,63 +1923,230 @@ const GlideJS = `
             return;
         }
 
-        fetch(url, { headers: { 'X-Requested-With': 'Glide-SPA' } })
+        const fullTargetUrl = fullURLPath(targetUrl);
+
+        if (push) {
+            const currentFull = window.location.pathname + window.location.search + window.location.hash;
+            history.replaceState({ scrollX: window.scrollX, scrollY: window.scrollY }, '', currentFull);
+        }
+
+        if (activeNavController) {
+            activeNavController.abort();
+        }
+        const navId = ++activeNavId;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        activeNavController = controller;
+
+        const timeoutMs = getNavTimeoutMs();
+        const timeoutTimer = controller ? setTimeout(function() { controller.abort(); }, timeoutMs) : null;
+
+        const targetEl = resolveRouteTarget(document, targetName);
+        let busyActive = false;
+        const busyTimer = setTimeout(function() {
+            if (navId !== activeNavId) return;
+            busyActive = true;
+            if (targetEl) targetEl.setAttribute('aria-busy', 'true');
+            showProgressBar();
+        }, 150);
+
+        document.dispatchEvent(new CustomEvent('glide:navigate-start', {
+            bubbles: true,
+            detail: { url: fullTargetUrl, target: targetName }
+        }));
+
+        // Show cached page immediately on popstate, then revalidate from server
+        if (!push && pageCache.has(fullTargetUrl)) {
+            const cached = pageCache.get(fullTargetUrl);
+            applyHTMLSwap(cached.html, targetName, fullTargetUrl, false, restoreState);
+        }
+
+        function cleanup() {
+            clearTimeout(busyTimer);
+            if (timeoutTimer) clearTimeout(timeoutTimer);
+            if (busyActive) {
+                if (targetEl) targetEl.removeAttribute('aria-busy');
+                hideProgressBar();
+            }
+            if (activeNavController === controller) {
+                activeNavController = null;
+            }
+        }
+
+        const prefetched = prefetchCache.get(fullTargetUrl);
+        const fetchPromise = prefetched
+            ? Promise.resolve({ ok: true, status: 200, redirected: false, url: targetUrl.href, headers: { get: function() { return 'text/html'; } }, text: function() { return Promise.resolve(prefetched); } })
+            : fetchWithRetry(fullTargetUrl, controller ? controller.signal : undefined, 1);
+
+        fetchPromise
             .then(function(res) {
-                if (res.redirected) {
-                    window.location.href = res.url;
-                    return null;
+                if (navId !== activeNavId) return null;
+
+                let finalPath = fullTargetUrl;
+                if (res.redirected && res.url) {
+                    const redirUrl = new URL(res.url, window.location.href);
+                    if (redirUrl.origin !== window.location.origin) {
+                        window.location.href = res.url;
+                        return null;
+                    }
+                    finalPath = fullURLPath(redirUrl);
                 }
+
                 if (!res.ok) {
                     console.error('[Glide Router] Navigation failed with HTTP ' + res.status + ': ' + url);
-                    if (res.status === 404) {
-                        const target = document.querySelector('[gs-route-target]') || document.body;
-                        if (target) {
-                            target.innerHTML = '<div class="gs-route-error gs-404"><h1>404 Not Found</h1><p>The requested page could not be found.</p></div>';
-                        }
+                    const ct = res.headers ? (res.headers.get('Content-Type') || '') : '';
+                    if (ct.indexOf('text/html') !== -1) {
+                        return res.text().then(function(errHtml) {
+                            applyHTMLSwap(errHtml, targetName, finalPath, push, restoreState);
+                            document.dispatchEvent(new CustomEvent('glide:navigate-error', {
+                                bubbles: true,
+                                detail: { url: finalPath, status: res.status }
+                            }));
+                            return null;
+                        });
                     }
-                    // For 500 or other errors, leave DOM unchanged and do not morph error body
+                    if (res.status === 404) {
+                        renderNavigationError(resolveRouteTarget(document, targetName), 404, finalPath, targetName, push);
+                    } else {
+                        renderNavigationError(resolveRouteTarget(document, targetName), res.status, finalPath, targetName, push);
+                    }
+                    document.dispatchEvent(new CustomEvent('glide:navigate-error', {
+                        bubbles: true,
+                        detail: { url: finalPath, status: res.status }
+                    }));
                     return null;
                 }
-                return res.text();
+
+                const okCT = res.headers ? (res.headers.get('Content-Type') || '') : '';
+                if (okCT && okCT.indexOf('text/html') === -1 && okCT.indexOf('application/xhtml+xml') === -1) {
+                    window.location.href = res.url || finalPath;
+                    return null;
+                }
+
+                const cc = res.headers ? (res.headers.get('Cache-Control') || '').toLowerCase() : '';
+                const noStore = cc.indexOf('no-store') !== -1;
+
+                return res.text().then(function(html) {
+                    return { html: html, finalPath: finalPath, noStore: noStore };
+                });
             })
-            .then(function(html) {
-                if (!html) return;
-                const parser = new DOMParser();
-                const doc = parser.parseFromString(html, 'text/html');
-
-                const oldTarget = document.querySelector('[gs-route-target]') || document.body;
-                const newTarget = doc.querySelector('[gs-route-target]') || doc.body;
-
-                if (oldTarget && newTarget) {
-                    morph(oldTarget, newTarget);
+            .then(function(payload) {
+                cleanup();
+                if (!payload || !payload.html || navId !== activeNavId) return;
+                if (!payload.noStore) {
+                    cacheSetBounded(pageCache, payload.finalPath, { html: payload.html }, PAGE_CACHE_MAX);
                 }
-
-                if (push) {
-                    history.pushState(null, '', url);
-                }
-
-                scanAndInit();
+                applyHTMLSwap(payload.html, targetName, payload.finalPath, push, restoreState);
+                document.dispatchEvent(new CustomEvent('glide:navigate-end', {
+                    bubbles: true,
+                    detail: { url: payload.finalPath, target: targetName }
+                }));
             })
             .catch(function(err) {
+                cleanup();
+                if (err && err.name === 'AbortError') return;
                 console.error('[Glide Router] Navigation error:', err);
-                window.location.href = url;
+                renderNavigationError(resolveRouteTarget(document, targetName), 0, fullTargetUrl, targetName, push);
+                document.dispatchEvent(new CustomEvent('glide:navigate-error', {
+                    bubbles: true,
+                    detail: { url: fullTargetUrl, error: err }
+                }));
             });
+    }
+
+    function shouldInterceptLink(link, e) {
+        if (!link) return false;
+        if (document.body && document.body.getAttribute('gs-route') === 'off') return false;
+        if (e && (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) return false;
+        if (link.closest('[gs-ignore]')) return false;
+        if (link.hasAttribute('download')) return false;
+        const targetAttr = link.getAttribute('target');
+        if (targetAttr && targetAttr.toLowerCase() !== '_self') return false;
+        const href = link.getAttribute('href');
+        if (!href || href.startsWith('#')) return false;
+        try {
+            const parsed = new URL(href, window.location.href);
+            return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === window.location.origin;
+        } catch(_) {
+            return false;
+        }
     }
 
     document.addEventListener('click', function(e) {
         const link = e.target.closest('a');
-        if (link && link.hasAttribute('gs-route')) {
-            const url = link.getAttribute('href');
-            if (url && !url.startsWith('#') && !url.startsWith('javascript:')) {
-                e.preventDefault();
-                navigate(url);
-            }
+        if (shouldInterceptLink(link, e)) {
+            e.preventDefault();
+            const targetName = link.getAttribute('gs-route') || '';
+            navigate(link.getAttribute('href'), true, null, targetName);
         }
     });
 
-    window.addEventListener('popstate', function() {
-        navigate(window.location.pathname, false);
+    window.addEventListener('popstate', function(e) {
+        const full = window.location.pathname + window.location.search + window.location.hash;
+        navigate(full, false, e.state || null, '');
     });
+
+    // ── Prefetching (Speculation Rules + 50ms hover / touchstart) ────────────
+    (function initPrefetch() {
+        if (navigator.connection && navigator.connection.saveData) return;
+
+        if (typeof HTMLScriptElement !== 'undefined' && typeof HTMLScriptElement.supports === 'function' && HTMLScriptElement.supports('speculationrules')) {
+            const spec = document.createElement('script');
+            spec.type = 'speculationrules';
+            spec.textContent = JSON.stringify({
+                prefetch: [{
+                    where: {
+                        and: [
+                            { href_matches: '/*' },
+                            { not: { selector_matches: '[gs-ignore], [download], [href*="logout"], [href*="signout"]' } }
+                        ]
+                    },
+                    eagerness: 'moderate'
+                }]
+            });
+            if (document.head) document.head.appendChild(spec);
+        }
+
+        function doPrefetch(link) {
+            if (!shouldInterceptLink(link, null)) return;
+            const href = link.getAttribute('href');
+            try {
+                const full = fullURLPath(new URL(href, window.location.href));
+                if (prefetchCache.has(full) || pageCache.has(full)) return;
+                fetch(full, { headers: { 'X-Requested-With': 'Glide-SPA', 'Purpose': 'prefetch' } })
+                    .then(function(r) {
+                        if (!r.ok) return null;
+                        const ct = r.headers ? (r.headers.get('Content-Type') || '') : '';
+                        if (ct && ct.indexOf('text/html') === -1 && ct.indexOf('application/xhtml+xml') === -1) return null;
+                        const cc = r.headers ? (r.headers.get('Cache-Control') || '').toLowerCase() : '';
+                        if (cc.indexOf('no-store') !== -1) return null;
+                        return r.text();
+                    })
+                    .then(function(html) {
+                        if (html) cacheSetBounded(prefetchCache, full, html, PREFETCH_CACHE_MAX);
+                    })
+                    .catch(function() {});
+            } catch(_) {}
+        }
+
+        let hoverTimer = null;
+        const isTouch = 'ontouchstart' in window || (navigator.maxTouchPoints || 0) > 0;
+        if (!isTouch) {
+            document.addEventListener('mouseover', function(e) {
+                const link = e.target.closest('a');
+                if (!shouldInterceptLink(link, null)) return;
+                clearTimeout(hoverTimer);
+                hoverTimer = setTimeout(function() { doPrefetch(link); }, 50);
+            });
+            document.addEventListener('mouseout', function() {
+                clearTimeout(hoverTimer);
+            });
+        } else {
+            document.addEventListener('touchstart', function(e) {
+                const link = e.target.closest('a');
+                if (link) doPrefetch(link);
+            }, { passive: true });
+        }
+    })();
 
     if (typeof MutationObserver !== 'undefined') {
         const observer = new MutationObserver(function(mutations) {

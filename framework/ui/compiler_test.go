@@ -1405,3 +1405,29 @@ func TestGeneratedComponents_UpToDate(t *testing.T) {
 		}
 	}
 }
+
+func TestCompiler_GlideContracts_KeyAndTarget(t *testing.T) {
+	c := NewAssetCompiler(t.TempDir(), t.TempDir())
+	c.RequireForeachKeys = true
+	c.RequireRouteTargets = true
+
+	// 1. @foreach without gs-key fails when RequireForeachKeys is enabled
+	if _, _, err := c.compileHTML("inbox", `@foreach(.Messages as msg)<div>{{ msg.Subject }}</div>@endforeach`); err == nil || !strings.Contains(err.Error(), "gs-key") {
+		t.Fatalf("expected compile error for @foreach without gs-key, got: %v", err)
+	}
+
+	// 2. @foreach with gs-key compiles cleanly
+	if _, _, err := c.compileHTML("inbox", `@foreach(.Messages as msg)<div gs-key="msg-{{ msg.ID }}">{{ msg.Subject }}</div>@endforeach`); err != nil {
+		t.Fatalf("expected keyed @foreach to compile cleanly, got: %v", err)
+	}
+
+	// 3. gs-route="pane" without matching gs-route-target="pane" fails
+	if _, _, err := c.compileHTML("nav", `<a href="/sent" gs-route="pane">Sent</a><div gs-route-target="other"></div>`); err == nil || !strings.Contains(err.Error(), "gs-route-target") {
+		t.Fatalf("expected compile error for missing gs-route-target, got: %v", err)
+	}
+
+	// 4. gs-route="pane" with matching gs-route-target="pane" compiles cleanly
+	if _, _, err := c.compileHTML("nav", `<a href="/sent" gs-route="pane">Sent</a><div gs-route-target="pane"></div>`); err != nil {
+		t.Fatalf("expected matched gs-route target to compile cleanly, got: %v", err)
+	}
+}

@@ -5,41 +5,51 @@ import (
 	"log"
 	"net"
 	netHTTP "net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 )
 
 var (
-	trustedProxiesMu sync.RWMutex
-	trustedProxies   []*net.IPNet
+	trustedProxiesMu         sync.RWMutex
+	trustedProxies           = defaultLoopbackPrefixes()
+	untrustedForwardWarnOnce sync.Once
 )
+
+func defaultLoopbackPrefixes() []netip.Prefix {
+	return []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+	}
+}
 
 // SetTrustedProxies configures trusted proxy IP addresses or CIDR subnets (SEC-10).
 func SetTrustedProxies(cidrs []string) error {
-	var parsed []*net.IPNet
+	var parsed []netip.Prefix
 	for _, c := range cidrs {
 		c = strings.TrimSpace(c)
 		if c == "" {
 			continue
 		}
 		if !strings.Contains(c, "/") {
-			ip := net.ParseIP(c)
-			if ip == nil {
+			addr, err := netip.ParseAddr(c)
+			if err != nil {
 				return fmt.Errorf("throttle: invalid IP %q", c)
 			}
-			mask := net.CIDRMask(32, 32)
-			if ip.To4() == nil {
-				mask = net.CIDRMask(128, 128)
+			addr = addr.Unmap()
+			bits := 32
+			if addr.Is6() {
+				bits = 128
 			}
-			parsed = append(parsed, &net.IPNet{IP: ip, Mask: mask})
+			parsed = append(parsed, netip.PrefixFrom(addr, bits))
 			continue
 		}
-		_, ipNet, err := net.ParseCIDR(c)
+		prefix, err := netip.ParsePrefix(c)
 		if err != nil {
 			return fmt.Errorf("throttle: invalid CIDR %q: %w", c, err)
 		}
-		parsed = append(parsed, ipNet)
+		parsed = append(parsed, prefix.Masked())
 	}
 	trustedProxiesMu.Lock()
 	trustedProxies = parsed
@@ -47,26 +57,38 @@ func SetTrustedProxies(cidrs []string) error {
 	return nil
 }
 
-// ResetTrustedProxies clears the trusted proxy list (for testing).
+// ResetTrustedProxies restores the default loopback trusted proxy list (for testing).
 func ResetTrustedProxies() {
 	trustedProxiesMu.Lock()
-	trustedProxies = nil
+	trustedProxies = defaultLoopbackPrefixes()
 	trustedProxiesMu.Unlock()
 }
 
-func isTrustedProxy(remoteAddr string) bool {
+func parseRemoteAddr(remoteAddr string) (netip.Addr, string) {
+	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
+		addr := ap.Addr().Unmap()
+		return addr, addr.String()
+	}
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
+		addr = addr.Unmap()
+		return addr, addr.String()
+	}
+	return netip.Addr{}, host
+}
+
+func isTrustedAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
 		return false
 	}
+	addr = addr.Unmap()
 	trustedProxiesMu.RLock()
 	defer trustedProxiesMu.RUnlock()
 	for _, p := range trustedProxies {
-		if p.Contains(ip) {
+		if p.Contains(addr) {
 			return true
 		}
 	}
@@ -75,25 +97,44 @@ func isTrustedProxy(remoteAddr string) bool {
 
 // clientIP resolves the target client IP address.
 // Forwarding headers (X-Forwarded-For, X-Real-IP) are ONLY trusted when RemoteAddr matches a trusted proxy (SEC-10).
+// X-Forwarded-For is walked from right to left, skipping trusted proxies and returning the first untrusted IP.
 func clientIP(r *netHTTP.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
+	remoteAddr, fallbackHost := parseRemoteAddr(r.RemoteAddr)
+
+	if !isTrustedAddr(remoteAddr) {
+		if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" {
+			untrustedForwardWarnOnce.Do(func() {
+				log.Printf("[Throttle] Warning: received X-Forwarded-For/X-Real-IP from untrusted RemoteAddr %q; ignoring forwarded headers (call http.SetTrustedProxies if behind a non-loopback proxy)", r.RemoteAddr)
+			})
+		}
+		return fallbackHost
 	}
 
-	if isTrustedProxy(r.RemoteAddr) {
-		if ip := r.Header.Get("X-Forwarded-For"); ip != "" {
-			if comma := strings.Index(ip, ","); comma != -1 {
-				return strings.TrimSpace(ip[:comma])
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			candidate := strings.TrimSpace(parts[i])
+			if candidate == "" {
+				continue
 			}
-			return strings.TrimSpace(ip)
-		}
-		if ip := r.Header.Get("X-Real-IP"); ip != "" {
-			return strings.TrimSpace(ip)
+			addr, err := netip.ParseAddr(candidate)
+			if err != nil {
+				continue
+			}
+			addr = addr.Unmap()
+			if !isTrustedAddr(addr) {
+				return addr.String()
+			}
 		}
 	}
 
-	return host
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if addr, err := netip.ParseAddr(xri); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+
+	return fallbackHost
 }
 
 type clientLimit struct {

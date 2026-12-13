@@ -168,3 +168,46 @@ func TestThrottle_SEC10_AcceptCriteria(t *testing.T) {
 		t.Fatalf("expected 0 active buckets after sweep, got %d", quickLimiter.ActiveBucketCount())
 	}
 }
+
+func TestThrottle_DefaultLoopbackAndRightToLeftXFF(t *testing.T) {
+	ResetTrustedProxies()
+	defer ResetTrustedProxies()
+
+	// 1. Default loopback proxy (e.g. Caddy on 127.0.0.1 or ::1) trusts X-Forwarded-For out of the box
+	// and walks right-to-left skipping trusted proxies (ignoring spoofed leftmost entries).
+	req := httptest.NewRequest("GET", "/login", nil)
+	req.RemoteAddr = "127.0.0.1:41234"
+	req.Header.Set("X-Forwarded-For", "8.8.8.8, 203.0.113.50, 127.0.0.1")
+	if got := clientIP(req); got != "203.0.113.50" {
+		t.Fatalf("expected right-to-left untrusted IP '203.0.113.50', got %q", got)
+	}
+
+	reqV6 := httptest.NewRequest("GET", "/login", nil)
+	reqV6.RemoteAddr = "[::1]:51234"
+	reqV6.Header.Set("X-Forwarded-For", "198.51.100.77")
+	if got := clientIP(reqV6); got != "198.51.100.77" {
+		t.Fatalf("expected IPv6 loopback proxy to trust XFF '198.51.100.77', got %q", got)
+	}
+
+	// 2. Separate visitors behind Caddy get separate rate-limit buckets by default
+	limiter := NewRateLimiter(1, time.Second)
+	mw := limiter.Middleware()
+	okNext := func(ctx *Context) error {
+		ctx.Writer.WriteHeader(http.StatusOK)
+		return nil
+	}
+
+	for _, ip := range []string{"203.0.113.10", "203.0.113.11"} {
+		r := httptest.NewRequest("GET", "/login", nil)
+		r.RemoteAddr = "127.0.0.1:8080"
+		r.Header.Set("X-Forwarded-For", ip)
+		w := httptest.NewRecorder()
+		_ = mw(&Context{Writer: w, Request: r}, okNext)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected distinct visitor %s behind loopback Caddy to be allowed, got %d", ip, w.Code)
+		}
+	}
+	if limiter.ActiveBucketCount() != 2 {
+		t.Fatalf("expected 2 separate client buckets behind loopback Caddy, got %d", limiter.ActiveBucketCount())
+	}
+}

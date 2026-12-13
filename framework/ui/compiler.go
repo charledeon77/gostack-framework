@@ -82,6 +82,12 @@ type AssetCompiler struct {
 	WarnUnknownFilters bool
 	// Warnings holds deduplicated, sorted warnings emitted by the most recent Run() (D53).
 	Warnings []CompileWarning
+	// RequireForeachKeys fails compilation when a @foreach block with HTML elements
+	// does not declare a gs-key="..." attribute for identity-safe DOM morphing.
+	RequireForeachKeys bool
+	// RequireRouteTargets fails compilation when a named gs-route="target" attribute
+	// has no matching gs-route-target="target" in the compiled page.
+	RequireRouteTargets bool
 }
 
 // WithFilterNames declares additional app-registered filter names on the compiler
@@ -538,6 +544,10 @@ func (c *AssetCompiler) compileHTML(componentName, rawHTML string) (string, bool
 		}
 	}
 
+	if err := c.validateGlideContracts(componentName, wrappedHTML); err != nil {
+		return "", false, err
+	}
+
 	matches := directiveRegex.FindAllStringIndex(wrappedHTML, -1)
 	if len(matches) == 0 {
 		warns, errExp := c.compileTextSegment(wrappedHTML, &sb, &needsFmt)
@@ -620,6 +630,59 @@ func (c *AssetCompiler) compileHTML(componentName, rawHTML string) (string, bool
 	}
 
 	return sb.String(), needsFmt, nil
+}
+
+var (
+	gsRouteNamedRegex       = regexp.MustCompile(`gs-route\s*=\s*["']([^"']+)["']`)
+	gsRouteTargetNamedRegex = regexp.MustCompile(`gs-route-target\s*=\s*["']([^"']+)["']`)
+)
+
+func (c *AssetCompiler) validateGlideContracts(componentName, html string) error {
+	if c.RequireForeachKeys {
+		type loopFrame struct {
+			startBody int
+			line      int
+		}
+		var stack []loopFrame
+		matches := directiveRegex.FindAllStringIndex(html, -1)
+		for _, m := range matches {
+			dir := html[m[0]:m[1]]
+			switch {
+			case strings.HasPrefix(dir, "@foreach("):
+				stack = append(stack, loopFrame{
+					startBody: m[1],
+					line:      calculateLine(html, dir),
+				})
+			case dir == "@endforeach":
+				if len(stack) == 0 {
+					continue
+				}
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				body := html[top.startBody:m[0]]
+				if strings.Contains(body, "<") && !strings.Contains(body, "gs-key=") {
+					return fmt.Errorf("%s:%d: @foreach block must declare gs-key=\"...\" for identity-safe DOM morphing", componentName, top.line)
+				}
+			}
+		}
+	}
+
+	if c.RequireRouteTargets {
+		targets := make(map[string]bool)
+		for _, m := range gsRouteTargetNamedRegex.FindAllStringSubmatch(html, -1) {
+			if len(m) > 1 && m[1] != "" {
+				targets[m[1]] = true
+			}
+		}
+		for _, m := range gsRouteNamedRegex.FindAllStringSubmatch(html, -1) {
+			if len(m) > 1 && m[1] != "" && !targets[m[1]] {
+				line := calculateLine(html, m[0])
+				return fmt.Errorf("%s:%d: gs-route=%q references missing gs-route-target=%q", componentName, line, m[1], m[1])
+			}
+		}
+	}
+
+	return nil
 }
 
 func (c *AssetCompiler) compileDirective(dirStr string, sb *strings.Builder, needsFmt *bool) error {
