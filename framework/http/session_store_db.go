@@ -33,7 +33,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	netHTTP "net/http"
 	"regexp"
@@ -42,6 +41,7 @@ import (
 	"time"
 
 	"github.com/charledeon77/gostack-framework/framework/contract"
+	"github.com/charledeon77/gostack-framework/framework/foundation/codec"
 	"github.com/charledeon77/gostack-framework/framework/foundation/safego"
 )
 
@@ -123,7 +123,7 @@ func (s *DBSession) All() map[string]any {
 func (s *DBSession) serialise() ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return json.Marshal(s.data)
+	return codec.MarshalTypedMap(s.data)
 }
 
 // DBSessionStore implements contract.SessionStore using a *sql.DB backend.
@@ -210,9 +210,11 @@ func (store *DBSessionStore) Load(id string) (contract.Session, error) {
 		return nil, fmt.Errorf("[DBSessionStore] Load: %w", err)
 	}
 
-	if err := json.Unmarshal([]byte(payload), &sess.data); err != nil {
+	if data, err := codec.UnmarshalTypedMap([]byte(payload)); err != nil {
 		// Corrupt payload — start fresh.
 		sess.data = make(map[string]any)
+	} else {
+		sess.data = data
 	}
 	return sess, nil
 }

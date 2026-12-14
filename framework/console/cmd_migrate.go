@@ -17,6 +17,9 @@ package console
 
 import (
 	"fmt"
+	"os"
+	"strings"
+
 	"github.com/charledeon77/gostack-framework"
 	"github.com/charledeon77/gostack-framework/framework/database"
 )
@@ -83,23 +86,41 @@ func (c *SeedCommand) RequiresDatabase() bool { return true }
 func (c *SeedCommand) Name() string { return "db:seed" }
 
 // Description returns the human-readable help text shown in the CLI command listing.
-func (c *SeedCommand) Description() string { return "Seed the database with records (Usage: db:seed [SeederName])" }
+func (c *SeedCommand) Description() string {
+	return "Seed the database with records (Usage: db:seed [SeederName] [--force])"
+}
 
 // Execute runs the seeding operation.
+// DX-02: Refuses to run in production environments unless --force is explicitly passed.
 func (c *SeedCommand) Execute(args []string) error {
 	if gostack.DB == nil {
 		return fmt.Errorf("seeding failed: database connection is uninitialized")
 	}
 
-	if len(args) > 0 {
-		seederName := args[0]
+	force := false
+	var positional []string
+	for _, a := range args {
+		if a == "--force" || a == "-f" {
+			force = true
+			continue
+		}
+		positional = append(positional, a)
+	}
+
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV")))
+	if (env == "production" || env == "prod") && !force {
+		return fmt.Errorf("seeding aborted in production environment: pass --force to run db:seed in production")
+	}
+
+	if len(positional) > 0 {
+		seederName := positional[0]
 		fmt.Printf("[GoStack CLI] Running database seeder: %s...\n", seederName)
-		if err := database.RunSeeder(seederName); err != nil {
+		if err := database.RunSeederWithForce(seederName, force); err != nil {
 			return fmt.Errorf("seeder failed: %w", err)
 		}
 	} else {
 		fmt.Println("[GoStack CLI] Running all database seeders...")
-		if err := database.RunAllSeeders(); err != nil {
+		if err := database.RunAllSeedersWithForce(force); err != nil {
 			return fmt.Errorf("seeding failed: %w", err)
 		}
 	}

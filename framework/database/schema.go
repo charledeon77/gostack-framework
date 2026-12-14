@@ -69,14 +69,94 @@ func (c *Column) Unique() *Column { c.isUnique = true; return c }
 // Default sets a default value for this column.
 func (c *Column) Default(val any) *Column { c.hasDefault = true; c.defaultVal = val; return c }
 
+// ForeignKey represents a FOREIGN KEY constraint on a column (PAR-07).
+type ForeignKey struct {
+	column    string
+	refTable  string
+	refColumn string
+	onDelete  string
+	onUpdate  string
+}
+
+// References sets the referenced column name on the target table.
+func (fk *ForeignKey) References(col string) *ForeignKey {
+	fk.refColumn = col
+	return fk
+}
+
+// On sets the referenced table name.
+func (fk *ForeignKey) On(table string) *ForeignKey {
+	fk.refTable = table
+	return fk
+}
+
+func normalizeFKAction(action string) string {
+	switch strings.ToUpper(strings.TrimSpace(action)) {
+	case "CASCADE":
+		return "CASCADE"
+	case "SET NULL":
+		return "SET NULL"
+	case "RESTRICT":
+		return "RESTRICT"
+	case "NO ACTION":
+		return "NO ACTION"
+	case "SET DEFAULT":
+		return "SET DEFAULT"
+	default:
+		return ""
+	}
+}
+
+// OnDelete sets the ON DELETE referential action (CASCADE, SET NULL, RESTRICT, NO ACTION, SET DEFAULT).
+func (fk *ForeignKey) OnDelete(action string) *ForeignKey {
+	fk.onDelete = normalizeFKAction(action)
+	return fk
+}
+
+// OnUpdate sets the ON UPDATE referential action (CASCADE, SET NULL, RESTRICT, NO ACTION, SET DEFAULT).
+func (fk *ForeignKey) OnUpdate(action string) *ForeignKey {
+	fk.onUpdate = normalizeFKAction(action)
+	return fk
+}
+
+type indexDef struct {
+	columns []string
+	unique  bool
+}
+
 // Table holds the full ordered list of column definitions for a CREATE TABLE statement.
 type Table struct {
-	columns []*Column
-	driver  string
+	columns  []*Column
+	indexes  []indexDef
+	foreigns []*ForeignKey
+	driver   string
 }
 
 // NewTable constructs a fresh Table definition bound to a specific driver.
 func NewTable(driver string) *Table { return &Table{driver: driver} }
+
+// Index registers a non-unique index on one or more columns (PAR-07).
+func (t *Table) Index(columns ...string) *Table {
+	if len(columns) > 0 {
+		t.indexes = append(t.indexes, indexDef{columns: columns, unique: false})
+	}
+	return t
+}
+
+// UniqueIndex registers a composite or single-column UNIQUE index (PAR-07).
+func (t *Table) UniqueIndex(columns ...string) *Table {
+	if len(columns) > 0 {
+		t.indexes = append(t.indexes, indexDef{columns: columns, unique: true})
+	}
+	return t
+}
+
+// Foreign registers a FOREIGN KEY constraint on the given column (PAR-07).
+func (t *Table) Foreign(column string) *ForeignKey {
+	fk := &ForeignKey{column: column}
+	t.foreigns = append(t.foreigns, fk)
+	return fk
+}
 
 // ID appends a driver-aware auto-incrementing primary key column.
 func (t *Table) ID() *Column {
@@ -128,17 +208,62 @@ func (t *Table) Timestamps() {
 	)
 }
 
-// Compile translates the full column list into a driver-aware CREATE TABLE SQL string.
+// Compile translates the full column and foreign-key list into a driver-aware CREATE TABLE SQL string.
 func (t *Table) Compile(tableName string) string {
-	var cols []string
+	var clauses []string
 	for _, col := range t.columns {
 		compiled := t.compileColumn(col)
 		if compiled == "" {
 			continue // skip columns with invalid names (already guarded in Builder.Create)
 		}
-		cols = append(cols, compiled)
+		clauses = append(clauses, compiled)
 	}
-	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (\n\t%s\n)", tableName, strings.Join(cols, ",\n\t"))
+	for _, fk := range t.foreigns {
+		if !identRegex.MatchString(fk.column) || !tableRegex.MatchString(fk.refTable) || !identRegex.MatchString(fk.refColumn) {
+			continue
+		}
+		stmt := fmt.Sprintf("FOREIGN KEY (%s) REFERENCES %s(%s)", fk.column, fk.refTable, fk.refColumn)
+		if fk.onDelete != "" {
+			stmt += " ON DELETE " + fk.onDelete
+		}
+		if fk.onUpdate != "" {
+			stmt += " ON UPDATE " + fk.onUpdate
+		}
+		clauses = append(clauses, stmt)
+	}
+	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (\n\t%s\n)", tableName, strings.Join(clauses, ",\n\t"))
+}
+
+// CompileIndexes generates driver-aware CREATE [UNIQUE] INDEX statements for all registered indexes (PAR-07).
+func (t *Table) CompileIndexes(tableName string) []string {
+	if !tableRegex.MatchString(tableName) {
+		return nil
+	}
+	var stmts []string
+	for _, idx := range t.indexes {
+		validCols := make([]string, 0, len(idx.columns))
+		for _, c := range idx.columns {
+			if identRegex.MatchString(c) {
+				validCols = append(validCols, c)
+			}
+		}
+		if len(validCols) == 0 {
+			continue
+		}
+		prefix := "idx"
+		kind := "INDEX"
+		if idx.unique {
+			prefix = "uniq"
+			kind = "UNIQUE INDEX"
+		}
+		idxName := fmt.Sprintf("%s_%s_%s", prefix, tableName, strings.Join(validCols, "_"))
+		if t.driver == "mysql" {
+			stmts = append(stmts, fmt.Sprintf("CREATE %s %s ON %s (%s)", kind, idxName, tableName, strings.Join(validCols, ", ")))
+		} else {
+			stmts = append(stmts, fmt.Sprintf("CREATE %s IF NOT EXISTS %s ON %s (%s)", kind, idxName, tableName, strings.Join(validCols, ", ")))
+		}
+	}
+	return stmts
 }
 
 func (t *Table) compileColumn(col *Column) string {
@@ -215,7 +340,7 @@ func NewBuilder(tx contract.Tx, driver string) *Builder {
 	return &Builder{tx: tx, driver: driver}
 }
 
-// Create compiles and executes a CREATE TABLE statement.
+// Create compiles and executes a CREATE TABLE statement along with any registered indexes.
 func (b *Builder) Create(tableName string, fn func(*Table)) error {
 	// F-207: validate table name before using it in DDL.
 	if !tableRegex.MatchString(tableName) {
@@ -226,6 +351,87 @@ func (b *Builder) Create(tableName string, fn func(*Table)) error {
 	ddl := tbl.Compile(tableName)
 	if err := b.tx.Exec(ddl); err != nil {
 		return fmt.Errorf("[Grapher] Create table '%s' failed: %w", tableName, err)
+	}
+	for _, idxDDL := range tbl.CompileIndexes(tableName) {
+		if err := b.tx.Exec(idxDDL); err != nil {
+			return fmt.Errorf("[Grapher] Create index on '%s' failed: %w", tableName, err)
+		}
+	}
+	return nil
+}
+
+// DropColumn removes a column from an existing table across Postgres, MySQL, and SQLite (PAR-07).
+func (b *Builder) DropColumn(tableName, columnName string) error {
+	if !tableRegex.MatchString(tableName) {
+		return fmt.Errorf("[Grapher] invalid table name %q for DropColumn", tableName)
+	}
+	if !identRegex.MatchString(columnName) {
+		return fmt.Errorf("[Grapher] invalid column name %q for DropColumn", columnName)
+	}
+	ddl := fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", tableName, columnName)
+	if err := b.tx.Exec(ddl); err != nil {
+		return fmt.Errorf("[Grapher] DropColumn '%s.%s' failed: %w", tableName, columnName, err)
+	}
+	return nil
+}
+
+// RenameColumn renames an existing column across Postgres, MySQL, and SQLite (PAR-07).
+func (b *Builder) RenameColumn(tableName, from, to string) error {
+	if !tableRegex.MatchString(tableName) {
+		return fmt.Errorf("[Grapher] invalid table name %q for RenameColumn", tableName)
+	}
+	if !identRegex.MatchString(from) || !identRegex.MatchString(to) {
+		return fmt.Errorf("[Grapher] invalid column name %q -> %q for RenameColumn", from, to)
+	}
+	ddl := fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s", tableName, from, to)
+	if err := b.tx.Exec(ddl); err != nil {
+		return fmt.Errorf("[Grapher] RenameColumn '%s.%s' -> '%s' failed: %w", tableName, from, to, err)
+	}
+	return nil
+}
+
+// AddIndex creates an index on an existing table (PAR-07).
+func (b *Builder) AddIndex(tableName string, unique bool, columns ...string) error {
+	if !tableRegex.MatchString(tableName) {
+		return fmt.Errorf("[Grapher] invalid table name %q for AddIndex", tableName)
+	}
+	if len(columns) == 0 {
+		return fmt.Errorf("[Grapher] AddIndex requires at least one column")
+	}
+	tbl := NewTable(b.driver)
+	if unique {
+		tbl.UniqueIndex(columns...)
+	} else {
+		tbl.Index(columns...)
+	}
+	stmts := tbl.CompileIndexes(tableName)
+	if len(stmts) == 0 {
+		return fmt.Errorf("[Grapher] AddIndex: invalid column name(s) %v", columns)
+	}
+	for _, stmt := range stmts {
+		if err := b.tx.Exec(stmt); err != nil {
+			return fmt.Errorf("[Grapher] AddIndex on '%s' failed: %w", tableName, err)
+		}
+	}
+	return nil
+}
+
+// DropIndex removes an index by name in a driver-aware manner (PAR-07).
+func (b *Builder) DropIndex(tableName, indexName string) error {
+	if !tableRegex.MatchString(tableName) {
+		return fmt.Errorf("[Grapher] invalid table name %q for DropIndex", tableName)
+	}
+	if !identRegex.MatchString(indexName) {
+		return fmt.Errorf("[Grapher] invalid index name %q for DropIndex", indexName)
+	}
+	var ddl string
+	if b.driver == "mysql" {
+		ddl = fmt.Sprintf("DROP INDEX %s ON %s", indexName, tableName)
+	} else {
+		ddl = fmt.Sprintf("DROP INDEX IF EXISTS %s", indexName)
+	}
+	if err := b.tx.Exec(ddl); err != nil {
+		return fmt.Errorf("[Grapher] DropIndex '%s' failed: %w", indexName, err)
 	}
 	return nil
 }

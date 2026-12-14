@@ -1689,8 +1689,26 @@ const GlideJS = `
     const PREFETCH_CACHE_MAX = 20;
     const pageCache = new Map();
     const prefetchCache = new Map();
+    const inFlightPrefetches = new Map();
     let activeNavController = null;
     let activeNavId = 0;
+
+    function invalidateCache() {
+        pageCache.clear();
+        prefetchCache.clear();
+    }
+
+    if (typeof global.fetch === 'function') {
+        const origFetch = global.fetch.bind(global);
+        global.fetch = function(input, init) {
+            const rawMethod = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
+            const method = String(rawMethod).toUpperCase();
+            if (method !== 'GET' && method !== 'HEAD') {
+                invalidateCache();
+            }
+            return origFetch(input, init);
+        };
+    }
 
     function cacheSetBounded(map, key, val, max) {
         if (map.has(key)) map.delete(key);
@@ -1754,31 +1772,51 @@ const GlideJS = `
     }
 
     function renderNavigationError(targetEl, status, url, targetName, push) {
-        if (!targetEl) return;
+        const host = document.body || targetEl;
+        if (!host) return;
+        const existing = document.getElementById('gs-route-error-banner');
+        if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
         const wrap = document.createElement('div');
+        wrap.id = 'gs-route-error-banner';
         wrap.className = status === 404 ? 'gs-route-error gs-404' : 'gs-route-error';
         wrap.setAttribute('role', 'alert');
         wrap.setAttribute('aria-live', 'polite');
+        wrap.style.cssText = 'position:fixed;bottom:16px;right:16px;max-width:420px;background:#1e293b;color:#f8fafc;border:1px solid #475569;border-radius:8px;padding:12px 16px;z-index:99999;box-shadow:0 10px 25px rgba(0,0,0,0.35);';
 
-        const heading = document.createElement('h1');
+        const heading = document.createElement('strong');
+        heading.style.display = 'block';
         heading.textContent = status === 404 ? '404 Not Found' : (status ? 'Error ' + status : 'Connection Error');
         const msg = document.createElement('p');
+        msg.style.cssText = 'margin:6px 0 10px;font-size:14px;';
         msg.textContent = status === 404
             ? 'The requested page could not be found.'
             : 'Unable to load the requested page. Please try again.';
+
+        const actions = document.createElement('div');
+        actions.style.cssText = 'display:flex;gap:8px;';
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'gs-retry-btn';
         btn.textContent = 'Retry';
         btn.addEventListener('click', function() {
+            if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
             navigate(url, push, null, targetName);
         });
+        const dismiss = document.createElement('button');
+        dismiss.type = 'button';
+        dismiss.className = 'gs-dismiss-btn';
+        dismiss.textContent = 'Dismiss';
+        dismiss.addEventListener('click', function() {
+            if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
+        });
 
+        actions.appendChild(btn);
+        actions.appendChild(dismiss);
         wrap.appendChild(heading);
         wrap.appendChild(msg);
-        wrap.appendChild(btn);
-        targetEl.innerHTML = '';
-        targetEl.appendChild(wrap);
+        wrap.appendChild(actions);
+        host.appendChild(wrap);
     }
 
     function morph(oldNode, newNode) {
@@ -1997,23 +2035,15 @@ const GlideJS = `
         }
 
         const prefetched = prefetchCache.get(fullTargetUrl);
+        const inFlight = !prefetched ? inFlightPrefetches.get(fullTargetUrl) : null;
         const fetchPromise = prefetched
-            ? Promise.resolve({
-                ok: true,
-                status: 200,
-                redirected: prefetched.redirected,
-                url: prefetched.finalUrl || targetUrl.href,
-                headers: {
-                    get: function(name) {
-                        const lower = (name || '').toLowerCase();
-                        if (lower === 'content-type') return prefetched.contentType || '';
-                        if (lower === 'cache-control') return prefetched.cacheControl || '';
-                        return '';
-                    }
-                },
-                text: function() { return Promise.resolve(prefetched.html); }
-            })
-            : fetchWithRetry(fullTargetUrl, controller ? controller.signal : undefined, 1);
+            ? Promise.resolve(makePrefetchResponse(prefetched, targetUrl.href))
+            : (inFlight
+                ? inFlight.then(function(entry) {
+                    if (entry) return makePrefetchResponse(entry, targetUrl.href);
+                    return fetchWithRetry(fullTargetUrl, controller ? controller.signal : undefined, 1);
+                })
+                : fetchWithRetry(fullTargetUrl, controller ? controller.signal : undefined, 1));
 
         fetchPromise
             .then(function(res) {
@@ -2031,17 +2061,6 @@ const GlideJS = `
 
                 if (!res.ok) {
                     console.error('[Glide Router] Navigation failed with HTTP ' + res.status + ': ' + url);
-                    const ct = res.headers ? (res.headers.get('Content-Type') || '') : '';
-                    if (ct.indexOf('text/html') !== -1) {
-                        return res.text().then(function(errHtml) {
-                            applyHTMLSwap(errHtml, targetName, finalPath, push, restoreState);
-                            document.dispatchEvent(new CustomEvent('glide:navigate-error', {
-                                bubbles: true,
-                                detail: { url: finalPath, status: res.status }
-                            }));
-                            return null;
-                        });
-                    }
                     renderNavigationError(resolveRouteTarget(document, targetName), res.status, finalPath, targetName, push);
                     document.dispatchEvent(new CustomEvent('glide:navigate-error', {
                         bubbles: true,
@@ -2123,28 +2142,31 @@ const GlideJS = `
         navigate(full, false, e.state || null, targetName);
     });
 
-    // ── Prefetching (Speculation Rules + 50ms hover / touchstart) ────────────
+    function makePrefetchResponse(entry, fallbackHref) {
+        return {
+            ok: true,
+            status: 200,
+            redirected: !!entry.redirected,
+            url: entry.finalUrl || fallbackHref,
+            headers: {
+                get: function(name) {
+                    const lower = (name || '').toLowerCase();
+                    if (lower === 'content-type') return entry.contentType || '';
+                    if (lower === 'cache-control') return entry.cacheControl || '';
+                    return '';
+                }
+            },
+            text: function() { return Promise.resolve(entry.html); }
+        };
+    }
+
+    // ── Prefetching (50ms hover / touchstart with in-flight deduplication) ──
+    // Note: Speculation Rules are announced via the server's Speculation-Rules HTTP header
+    // (/__gostack/speculationrules.json) so default strict CSP never blocks an inline script.
     (function initPrefetch() {
         if (navigator.connection && navigator.connection.saveData) return;
 
         const unsafeActionSelector = '[gs-ignore], [download], [href*="logout"], [href*="signout"], [href*="unsubscribe"], [href*="verify"], [href*="confirm"], [href*="reset"], [href*="delete"], [href*="activate"]';
-
-        if (typeof HTMLScriptElement !== 'undefined' && typeof HTMLScriptElement.supports === 'function' && HTMLScriptElement.supports('speculationrules')) {
-            const spec = document.createElement('script');
-            spec.type = 'speculationrules';
-            spec.textContent = JSON.stringify({
-                prefetch: [{
-                    where: {
-                        and: [
-                            { href_matches: '/*' },
-                            { not: { selector_matches: unsafeActionSelector } }
-                        ]
-                    },
-                    eagerness: 'moderate'
-                }]
-            });
-            if (document.head) document.head.appendChild(spec);
-        }
 
         function doPrefetch(link) {
             if (!shouldInterceptLink(link, null)) return;
@@ -2152,8 +2174,8 @@ const GlideJS = `
             const href = link.getAttribute('href');
             try {
                 const full = fullURLPath(new URL(href, window.location.href));
-                if (prefetchCache.has(full) || pageCache.has(full)) return;
-                fetch(full, { headers: { 'X-Requested-With': 'Glide-SPA', 'Purpose': 'prefetch' } })
+                if (prefetchCache.has(full) || pageCache.has(full) || inFlightPrefetches.has(full)) return;
+                const p = fetch(full, { headers: { 'X-Requested-With': 'Glide-SPA', 'Purpose': 'prefetch' } })
                     .then(function(r) {
                         if (!r.ok) return null;
                         const ct = r.headers ? (r.headers.get('Content-Type') || '') : '';
@@ -2171,9 +2193,17 @@ const GlideJS = `
                         });
                     })
                     .then(function(entry) {
-                        if (entry && entry.html) cacheSetBounded(prefetchCache, full, entry, PREFETCH_CACHE_MAX);
+                        if (entry && entry.html) {
+                            cacheSetBounded(prefetchCache, full, entry, PREFETCH_CACHE_MAX);
+                            return entry;
+                        }
+                        return null;
                     })
-                    .catch(function() {});
+                    .catch(function() { return null; })
+                    .finally(function() {
+                        inFlightPrefetches.delete(full);
+                    });
+                inFlightPrefetches.set(full, p);
             } catch(_) {}
         }
 
@@ -2220,12 +2250,24 @@ const GlideJS = `
         scanAndInit();
     }
 
+    // Invalidate cached pages/prefetches whenever any non-GET form submits.
+    document.addEventListener('submit', function(e) {
+        const form = e.target;
+        if (form && form.tagName === 'FORM') {
+            const method = (form.getAttribute('method') || 'GET').toUpperCase();
+            if (method !== 'GET' && method !== 'HEAD') {
+                invalidateCache();
+            }
+        }
+    });
+
     // Public API
     global.Glide = {
-        version: '1.0.27',
+        version: '1.0.34',
         init:    scanAndInit,
         eval:    evaluate,
         store:   registerStore,
+        invalidateCache: invalidateCache,
         directive: function(name, callback) { customDirectives[name] = callback; },
         magic:     function(name, callback) { customMagics[name] = callback; },
         component: function(name, definition) { componentRegistry[name] = definition; },

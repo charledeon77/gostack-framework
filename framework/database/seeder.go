@@ -12,7 +12,11 @@ by the console db:seed command.
 */
 package database
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+	"strings"
+)
 
 // Seeder defines the contract for populating database tables with seed data.
 type Seeder interface {
@@ -22,14 +26,30 @@ type Seeder interface {
 // seederRegistry holds all registered seeder implementations by name.
 var seederRegistry = make(map[string]Seeder)
 
+func checkSeedEnvironment(force bool) error {
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV")))
+	if (env == "production" || env == "prod") && !force {
+		return fmt.Errorf("seeding aborted in production environment: pass --force to run seeders in production")
+	}
+	return nil
+}
+
 // RegisterSeeder adds a seeder to the global registry.
 // Typically called from init() in generated seeder files.
 func RegisterSeeder(name string, s Seeder) {
 	seederRegistry[name] = s
 }
 
-// RunSeeder runs a single seeder by name.
+// RunSeeder runs a single seeder by name (refuses in APP_ENV=production).
 func RunSeeder(name string) error {
+	return RunSeederWithForce(name, false)
+}
+
+// RunSeederWithForce runs a single seeder by name, allowing production execution only when force is true.
+func RunSeederWithForce(name string, force bool) error {
+	if err := checkSeedEnvironment(force); err != nil {
+		return err
+	}
 	seeder, exists := seederRegistry[name]
 	if !exists {
 		return fmt.Errorf("seeder '%s' not found in registry", name)
@@ -37,9 +57,17 @@ func RunSeeder(name string) error {
 	return seeder.Run()
 }
 
-// RunAllSeeders runs all registered seeders. If "DatabaseSeeder" exists,
+// RunAllSeeders runs all registered seeders (refuses in APP_ENV=production). If "DatabaseSeeder" exists,
 // it runs only DatabaseSeeder. Otherwise, it runs all registered seeders.
 func RunAllSeeders() error {
+	return RunAllSeedersWithForce(false)
+}
+
+// RunAllSeedersWithForce runs all registered seeders, allowing production execution only when force is true.
+func RunAllSeedersWithForce(force bool) error {
+	if err := checkSeedEnvironment(force); err != nil {
+		return err
+	}
 	if ds, exists := seederRegistry["DatabaseSeeder"]; exists {
 		fmt.Println("[GoStack CLI] Running DatabaseSeeder...")
 		return ds.Run()

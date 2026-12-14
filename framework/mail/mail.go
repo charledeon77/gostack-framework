@@ -36,9 +36,11 @@ Implementation:
 package mail
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	htmltpl "html/template"
 	"io"
 	"mime"
 	"net"
@@ -47,8 +49,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/charledeon77/gostack-framework/framework/contract"
 )
+
+var msgIDSeq uint64
 
 // Config defines the configuration properties required to connect to an SMTP server.
 type Config struct {
@@ -83,12 +90,93 @@ type Message struct {
 
 // Mailer handles SMTP email dispatch.
 type Mailer struct {
-	cfg Config
+	cfg      Config
+	renderer func(nameOrTemplate string, data any) (string, error)
+	sendHook func(Message) error
 }
 
 // NewMailer creates a new Mailer instance.
 func NewMailer(cfg Config) *Mailer {
 	return &Mailer{cfg: cfg}
+}
+
+// SetTemplateRenderer configures a custom HTML template renderer (such as Tempose) for SendTemplate (DX-04).
+func (m *Mailer) SetTemplateRenderer(fn func(nameOrTemplate string, data any) (string, error)) {
+	m.renderer = fn
+}
+
+// RenderTemplate renders an HTML email template with data using the configured renderer or html/template (DX-04).
+func (m *Mailer) RenderTemplate(tplSource string, data any) (string, error) {
+	if m.renderer != nil {
+		return m.renderer(tplSource, data)
+	}
+	t, err := htmltpl.New("mail").Parse(tplSource)
+	if err != nil {
+		return "", fmt.Errorf("mail: template parse failed: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := t.Execute(&buf, data); err != nil {
+		return "", fmt.Errorf("mail: template execute failed: %w", err)
+	}
+	return buf.String(), nil
+}
+
+// SendTemplate renders an HTML template and sends the resulting email message (DX-04).
+func (m *Mailer) SendTemplate(to []string, subject, tplSource string, data any) error {
+	htmlBody, err := m.RenderTemplate(tplSource, data)
+	if err != nil {
+		return err
+	}
+	return m.Send(Message{
+		To:       to,
+		Subject:  subject,
+		HTMLBody: htmlBody,
+	})
+}
+
+// QueuedMailJob implements contract.Job and contract.Retryable for async mail delivery (DX-04).
+type QueuedMailJob struct {
+	Mailer   *Mailer
+	Msg      Message
+	Attempts int
+}
+
+// Name returns the unique job identifier for QueuedMailJob.
+func (j *QueuedMailJob) Name() string { return "mail:send" }
+
+// MaxAttempts returns the maximum retry attempts before failing permanently (defaults to 3).
+func (j *QueuedMailJob) MaxAttempts() int {
+	if j.Attempts > 0 {
+		return j.Attempts
+	}
+	return 3
+}
+
+// Handle executes the queued email send.
+func (j *QueuedMailJob) Handle() error {
+	if j.Mailer == nil {
+		return fmt.Errorf("mail: QueuedMailJob missing Mailer")
+	}
+	return j.Mailer.Send(j.Msg)
+}
+
+// QueueSend validates msg and enqueues it onto q for background delivery with retries (DX-04).
+func (m *Mailer) QueueSend(q contract.Queue, msg Message, maxAttempts ...int) error {
+	if q == nil {
+		return fmt.Errorf("mail: QueueSend requires a non-nil queue")
+	}
+	if err := m.Validate(msg); err != nil {
+		return fmt.Errorf("mail: message validation failed: %w", err)
+	}
+	attempts := 3
+	if len(maxAttempts) > 0 && maxAttempts[0] > 0 {
+		attempts = maxAttempts[0]
+	}
+	return q.Push(&QueuedMailJob{
+		Mailer:   m,
+		Msg:      msg,
+		Attempts: attempts,
+	})
 }
 
 // NewMessage returns a fluent MessageBuilder seeded with a subject.
@@ -200,6 +288,9 @@ func (m *Mailer) Send(msg any) error {
 
 	if err := m.Validate(mailMsg); err != nil {
 		return err
+	}
+	if m.sendHook != nil {
+		return m.sendHook(mailMsg)
 	}
 
 	addr := net.JoinHostPort(m.cfg.Host, fmt.Sprintf("%d", m.cfg.Port))
@@ -392,7 +483,8 @@ func (m *Mailer) BuildRaw(msg Message) ([]byte, error) {
 		host = "localhost"
 	}
 	b.WriteString(fmt.Sprintf("Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z)))
-	b.WriteString(fmt.Sprintf("Message-ID: <%d.%d@%s>\r\n", time.Now().UnixNano(), os.Getpid(), host))
+	seq := atomic.AddUint64(&msgIDSeq, 1)
+	b.WriteString(fmt.Sprintf("Message-ID: <%d.%d.%d@%s>\r\n", time.Now().UnixNano(), os.Getpid(), seq, host))
 
 	b.WriteString("MIME-Version: 1.0\r\n")
 

@@ -33,6 +33,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	gostack "github.com/charledeon77/gostack-framework"
+	"github.com/charledeon77/gostack-framework/framework/database"
+	_ "modernc.org/sqlite"
 )
 
 type mockCommand struct {
@@ -491,6 +495,30 @@ func TestCommand_DatabaseDependencyContract(t *testing.T) {
 		if dep, isDep := cmd.(DatabaseDependent); isDep && dep.RequiresDatabase() {
 			t.Errorf("command %q should NOT require a database connection, but RequiresDatabase() returned true", name)
 		}
+	}
+}
+
+func TestDX02_SeedCommandBlocksProductionWithoutForce(t *testing.T) {
+	adapter, err := database.NewSQLAdapter("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer adapter.Close()
+
+	oldDB := gostack.DB
+	gostack.DB = adapter
+	defer func() { gostack.DB = oldDB }()
+
+	os.Setenv("APP_ENV", "production")
+	defer os.Unsetenv("APP_ENV")
+
+	cmd := &SeedCommand{}
+	err = cmd.Execute(nil)
+	if err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected production seed without --force to fail with --force hint, got: %v", err)
+	}
+	if err := cmd.Execute([]string{"--force"}); err != nil {
+		t.Fatalf("expected production seed with --force to succeed, got: %v", err)
 	}
 }
 

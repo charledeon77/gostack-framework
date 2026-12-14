@@ -519,6 +519,22 @@ func (p *UserProvider) ValidateCredentials(user contract.Authenticatable, creden
 	}
 	return p.hasher.Verify(plain, user.GetPassword())
 }
+
+// RehashPasswordIfNeeded upgrades legacy bcrypt hashes (cost < 12) transparently on login (PAR-15).
+func (p *UserProvider) RehashPasswordIfNeeded(user contract.Authenticatable, plain string) error {
+	rehasher, ok := p.hasher.(interface{ NeedsRehash(string) bool })
+	if !ok || !rehasher.NeedsRehash(user.GetPassword()) {
+		return nil
+	}
+	newHash, err := p.hasher.Hash(plain)
+	if err != nil {
+		return err
+	}
+	_, err = p.db.Table("users").Where("id", "=", user.GetID()).Update(map[string]any{
+		"password": newHash,
+	})
+	return err
+}
 `,
 	}
 
@@ -558,7 +574,7 @@ import (
 // AuthController coordinates user logins, registration, and logouts.
 //
 // Recommended Route Wiring in routes/web.go or main.go:
-//   authCtrl := controller.NewAuthController(gostack.DB, auth.NewBcryptHasher(10))
+//   authCtrl := controller.NewAuthController(gostack.DB, auth.NewBcryptHasher(auth.DefaultBcryptCost))
 //   web := router.Group("/", sessionMiddleware, auth.CSRF(""))
 //   web.Get("/login", authCtrl.ShowLogin)
 //   web.Post("/login", authCtrl.Login)
@@ -853,10 +869,10 @@ func RegisterAuthRoutes(router *http.Router, db contract.Database, hasher contra
 	fmt.Println("[GoStack CLI] Scaffolding authentication subsystem completed successfully!")
 	fmt.Println("[GoStack CLI] Next steps:")
 	fmt.Println("  1. Import the generated user and userprovider models in main.go")
-	fmt.Println("  2. Call gostack.InitAuth(\"session\", model.NewUserProvider(auth.NewBcryptHasher(10)))")
+	fmt.Println("  2. Call gostack.InitAuth(\"session\", model.NewUserProvider(auth.NewBcryptHasher(auth.DefaultBcryptCost)))")
 	fmt.Println("  3. Run your migrations: go run cmd/gostack/main.go migrate")
 	fmt.Println("  4. Wire authentication routes in main.go:")
-	fmt.Println("       routes.RegisterAuthRoutes(router, gostack.DB, auth.NewBcryptHasher(10), sessionMiddleware)")
+	fmt.Println("       routes.RegisterAuthRoutes(router, gostack.DB, auth.NewBcryptHasher(auth.DefaultBcryptCost), sessionMiddleware)")
 	return nil
 }
 

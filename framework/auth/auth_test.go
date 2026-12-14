@@ -559,3 +559,130 @@ func TestAuthThrottle_SpoofedXFFDoesNotResetBucket(t *testing.T) {
 	}
 }
 
+type rehashMockProvider struct {
+	*mockUserProvider
+	rehashed string
+	hasher   *BcryptHasher
+}
+
+func (p *rehashMockProvider) ValidateCredentials(user contract.Authenticatable, credentials map[string]any) bool {
+	plain, _ := credentials["password"].(string)
+	return p.hasher.Verify(plain, user.GetPassword())
+}
+
+func (p *rehashMockProvider) RehashPasswordIfNeeded(user contract.Authenticatable, plain string) error {
+	if p.hasher.NeedsRehash(user.GetPassword()) {
+		newHash, err := p.hasher.Hash(plain)
+		if err != nil {
+			return err
+		}
+		p.rehashed = newHash
+	}
+	return nil
+}
+
+func TestPAR14_CSRFTokenRotatesOnLoginAndNonStringSafe(t *testing.T) {
+	store := http.NewInMemoryStore()
+	prov := newMockUserProvider()
+	user := &mockUser{id: int64(1), email: "alice@example.com", password: "pw"}
+	prov.users[int64(1)] = user
+	guard := NewSessionGuard("web", prov, store, "gostack_session")
+
+	// 1. Non-string csrf_token in session must not panic; regenerates a valid string token
+	sessBad, _ := store.Load("sess-bad")
+	sessBad.Set("csrf_token", 99999)
+	_ = store.Save(sessBad)
+
+	mw := CSRF("XSRF-TOKEN")
+	reqGet := httptest.NewRequest("GET", "/form", nil)
+	wGet := httptest.NewRecorder()
+	ctxGet := &http.Context{Request: reqGet, Writer: wGet}
+	ctxGet.Set("session", sessBad)
+	if err := mw(ctxGet, func(c *http.Context) error { return nil }); err != nil {
+		t.Fatalf("CSRF GET with non-string session value failed: %v", err)
+	}
+	preToken, ok := sessBad.Get("csrf_token").(string)
+	if !ok || preToken == "" {
+		t.Fatalf("expected non-string csrf_token to be regenerated as string, got %T (%v)", sessBad.Get("csrf_token"), sessBad.Get("csrf_token"))
+	}
+
+	// 2. Login rotates CSRF token; old token is rejected with 403
+	reqLogin := httptest.NewRequest("POST", "/login", nil)
+	reqLogin = reqLogin.WithContext(context.WithValue(reqLogin.Context(), contract.SessionContextKey, sessBad))
+	reqLogin = reqLogin.WithContext(context.WithValue(reqLogin.Context(), contract.SessionStoreContextKey, store))
+	wLogin := httptest.NewRecorder()
+	if err := guard.Login(wLogin, reqLogin, user); err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+
+	newSessVal := reqLogin.Context().Value(contract.SessionContextKey)
+	newSess := newSessVal.(contract.Session)
+	postToken, _ := newSess.Get("csrf_token").(string)
+	if postToken == "" || postToken == preToken {
+		t.Fatalf("expected CSRF token to rotate on Login (pre=%q, post=%q)", preToken, postToken)
+	}
+
+	// Replay pre-login token -> 403
+	reqReplay := httptest.NewRequest("POST", "/transfer", nil)
+	reqReplay.Header.Set("X-CSRF-Token", preToken)
+	wReplay := httptest.NewRecorder()
+	ctxReplay := &http.Context{Request: reqReplay, Writer: wReplay}
+	ctxReplay.Set("session", newSess)
+	_ = mw(ctxReplay, func(c *http.Context) error {
+		t.Fatal("handler must not execute on replayed pre-login CSRF token")
+		return nil
+	})
+	if wReplay.Code != 403 {
+		t.Fatalf("expected 403 on replayed pre-login CSRF token, got %d", wReplay.Code)
+	}
+}
+
+func TestPAR15_BcryptDefaultCost12AndRehashAnd72ByteLimit(t *testing.T) {
+	// 1. Default cost is 12
+	h12 := NewBcryptHasher(0)
+	if h12.cost != 12 {
+		t.Fatalf("expected default bcrypt cost 12, got %d", h12.cost)
+	}
+
+	// 2. >72 byte password returns ErrPasswordTooLong and Verify rejects
+	longPass := strings.Repeat("a", 73)
+	if _, err := h12.Hash(longPass); err != ErrPasswordTooLong {
+		t.Fatalf("expected ErrPasswordTooLong for 73-byte password, got %v", err)
+	}
+	if h12.Verify(longPass, "$2a$12$invalid") {
+		t.Fatal("expected Verify to reject >72-byte password")
+	}
+
+	// 3. Cost-10 hash triggers NeedsRehash and Attempt upgrades it to cost 12
+	h10 := NewBcryptHasher(10)
+	legacyHash, err := h10.Hash("secret123")
+	if err != nil {
+		t.Fatalf("legacy hash failed: %v", err)
+	}
+	if !h12.NeedsRehash(legacyHash) {
+		t.Fatal("expected cost-10 hash to require rehash under cost-12 hasher")
+	}
+
+	store := http.NewInMemoryStore()
+	sess, _ := store.Load("sess-rehash")
+	_ = store.Save(sess)
+	baseProv := newMockUserProvider()
+	baseProv.users[int64(1)] = &mockUser{id: int64(1), email: "u@example.com", password: legacyHash}
+	prov := &rehashMockProvider{
+		mockUserProvider: baseProv,
+		hasher:           h12,
+	}
+	guard := NewSessionGuard("web", prov, store, "gostack_session")
+
+	req := httptest.NewRequest("POST", "/login", nil)
+	req = req.WithContext(context.WithValue(req.Context(), contract.SessionContextKey, sess))
+	req = req.WithContext(context.WithValue(req.Context(), contract.SessionStoreContextKey, store))
+	w := httptest.NewRecorder()
+	if err := guard.Attempt(w, req, map[string]any{"email": "u@example.com", "password": "secret123"}); err != nil {
+		t.Fatalf("Attempt failed: %v", err)
+	}
+	if prov.rehashed == "" || h12.NeedsRehash(prov.rehashed) {
+		t.Fatalf("expected Attempt to rehash cost-10 password to cost-12, got %q", prov.rehashed)
+	}
+}
+

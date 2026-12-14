@@ -13,9 +13,22 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charledeon77/gostack-framework/framework/contract"
 )
+
+func respondAdmin500(w http.ResponseWriter, context string, err error) {
+	var b [4]byte
+	var refID string
+	if _, rerr := rand.Read(b[:]); rerr == nil {
+		refID = hex.EncodeToString(b[:])
+	} else {
+		refID = fmt.Sprintf("%x", time.Now().UnixNano()&0xffffffff)
+	}
+	log.Printf("[GoStack Admin] %s (ref=%s): %v", context, refID, err)
+	http.Error(w, fmt.Sprintf("500 Internal Server Error (ref: %s)", refID), http.StatusInternalServerError)
+}
 
 const adminCSRFCookieName = "admin_csrf"
 
@@ -355,16 +368,14 @@ func handleList(w http.ResponseWriter, r *http.Request, db *sql.DB, modelName, c
 	query := fmt.Sprintf("SELECT * FROM %s LIMIT %d OFFSET %d", entry.TableName, pageSize, offset)
 	rows, err := db.Query(query)
 	if err != nil {
-		log.Printf("[GoStack Admin] Query error: %v", err)
-		http.Error(w, "500 Internal Server Error: Query failed", http.StatusInternalServerError)
+		respondAdmin500(w, "Query error", err)
 		return
 	}
 	defer rows.Close()
 
 	cols, err := rows.Columns()
 	if err != nil {
-		log.Printf("[GoStack Admin] Columns error: %v", err)
-		http.Error(w, "500 Internal Server Error: Failed to inspect columns", http.StatusInternalServerError)
+		respondAdmin500(w, "Columns error", err)
 		return
 	}
 	var tableRows string
@@ -376,8 +387,7 @@ func handleList(w http.ResponseWriter, r *http.Request, db *sql.DB, modelName, c
 			ptrs[i] = &vals[i]
 		}
 		if err := rows.Scan(ptrs...); err != nil {
-			log.Printf("[GoStack Admin] Scan error: %v", err)
-			http.Error(w, fmt.Sprintf("500 Internal Server Error: Failed to scan row: %v", err), http.StatusInternalServerError)
+			respondAdmin500(w, "Scan error", err)
 			return
 		}
 		tableRows += "<tr>"
@@ -398,8 +408,7 @@ func handleList(w http.ResponseWriter, r *http.Request, db *sql.DB, modelName, c
 		tableRows += fmt.Sprintf(`<td><a href="%s/%s/%s">Edit</a> | <form method="POST" action="%s/%s/%s/delete" class="inline-form"><input type="hidden" name="_csrf" value="%s"><button type="submit" class="btn-delete-link">Delete</button></form></td></tr>`, escPrefix, escModel, escID, escPrefix, escModel, escID, escCSRF)
 	}
 	if err := rows.Err(); err != nil {
-		log.Printf("[GoStack Admin] Row iteration error: %v", err)
-		http.Error(w, fmt.Sprintf("500 Internal Server Error: Row iteration error: %v", err), http.StatusInternalServerError)
+		respondAdmin500(w, "Row iteration error", err)
 		return
 	}
 
@@ -569,8 +578,7 @@ func handleDestroy(w http.ResponseWriter, r *http.Request, db *sql.DB, modelName
 	isPg := isPostgresDB(db)
 	query := fmt.Sprintf("DELETE FROM %s WHERE id = %s", entry.TableName, sqlPlaceholder(isPg, 1))
 	if _, err := db.Exec(query, id); err != nil {
-		log.Printf("[GoStack Admin] Delete error: %v", err)
-		http.Error(w, "500 Internal Server Error: Failed to delete record", http.StatusInternalServerError)
+		respondAdmin500(w, "Delete error", err)
 		return
 	}
 	http.Redirect(w, r, prefix+"/"+modelName, http.StatusFound)

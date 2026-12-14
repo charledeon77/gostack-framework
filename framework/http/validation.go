@@ -449,3 +449,182 @@ var safeIdentifierPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 func isSafeIdentifier(name string) bool {
 	return safeIdentifierPattern.MatchString(name)
 }
+
+// In returns a Rule that accepts only values present in allowed (PAR-18).
+func In(allowed ...string) Rule {
+	set := make(map[string]bool, len(allowed))
+	for _, a := range allowed {
+		set[a] = true
+	}
+	return func(field, value string) (bool, string) {
+		if !set[value] {
+			return false, fmt.Sprintf("%s must be one of [%s]", field, strings.Join(allowed, ", "))
+		}
+		return true, ""
+	}
+}
+
+// Confirmed returns a Rule that requires the field value to equal otherValue (PAR-18).
+func Confirmed(otherValue string) Rule {
+	return func(field, value string) (bool, string) {
+		if value != otherValue {
+			return false, field + " confirmation does not match"
+		}
+		return true, ""
+	}
+}
+
+// Exists returns a Rule that verifies value exists in table.column (PAR-18).
+func Exists(db contract.Database, table, column string) Rule {
+	return func(field, value string) (bool, string) {
+		if db == nil || !isSafeIdentifier(table) || !isSafeIdentifier(column) {
+			return false, fmt.Sprintf("%s existence check unavailable", field)
+		}
+		placeholder := "?"
+		if drv := db.Driver(); drv == "postgres" || drv == "cockroach" || drv == "cockroachdb" {
+			placeholder = "$1"
+		}
+		query := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s = %s", table, column, placeholder)
+		result, err := db.Query(query, value)
+		if err != nil {
+			return false, fmt.Sprintf("%s existence check unavailable", field)
+		}
+		rows, ok := result.(*sql.Rows)
+		if !ok {
+			return false, fmt.Sprintf("%s existence check unavailable", field)
+		}
+		defer rows.Close()
+
+		var count int
+		if rows.Next() {
+			if err := rows.Scan(&count); err != nil {
+				return false, fmt.Sprintf("%s existence check unavailable", field)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return false, fmt.Sprintf("%s existence check unavailable", field)
+		}
+		if count == 0 {
+			return false, fmt.Sprintf("selected %s is invalid", field)
+		}
+		return true, ""
+	}
+}
+
+// IsUniqueExcept behaves like IsUnique while excluding the record matching exceptColumn=exceptValue (PAR-18).
+func IsUniqueExcept(db contract.Database, table, column, exceptColumn string, exceptValue any) Rule {
+	return func(field, value string) (bool, string) {
+		if db == nil || !isSafeIdentifier(table) || !isSafeIdentifier(column) || !isSafeIdentifier(exceptColumn) {
+			return false, fmt.Sprintf("%s uniqueness check unavailable", field)
+		}
+		p1, p2 := "?", "?"
+		if drv := db.Driver(); drv == "postgres" || drv == "cockroach" || drv == "cockroachdb" {
+			p1, p2 = "$1", "$2"
+		}
+		query := fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s = %s AND %s != %s", table, column, p1, exceptColumn, p2)
+		result, err := db.Query(query, value, exceptValue)
+		if err != nil {
+			return false, fmt.Sprintf("%s uniqueness check unavailable", field)
+		}
+		rows, ok := result.(*sql.Rows)
+		if !ok {
+			return false, fmt.Sprintf("%s uniqueness check unavailable", field)
+		}
+		defer rows.Close()
+
+		var count int
+		if rows.Next() {
+			if err := rows.Scan(&count); err != nil {
+				return false, fmt.Sprintf("%s uniqueness check unavailable", field)
+			}
+			if count > 0 {
+				return false, fmt.Sprintf("%s has already been taken", field)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return false, fmt.Sprintf("%s uniqueness check unavailable", field)
+		}
+		return true, ""
+	}
+}
+
+// RulesWithConfig extends Rules with nested/array paths ("Address.City", "Items.*.Name"),
+// custom error messages, and :attribute name substitution (PAR-18).
+func RulesWithConfig(src any, set RuleSet, messages map[string]string, attributes map[string]string) map[string]string {
+	errs := make(map[string]string)
+	v := reflect.ValueOf(src)
+	if v.Kind() == reflect.Ptr {
+		v = v.Elem()
+	}
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return errs
+	}
+
+	for pathExpr, ruleList := range set {
+		targets := resolveRuleTargets(v, pathExpr)
+		for _, target := range targets {
+			displayField := target.key
+			if attr, ok := attributes[pathExpr]; ok && attr != "" {
+				displayField = attr
+			} else if attr, ok := attributes[target.key]; ok && attr != "" {
+				displayField = attr
+			}
+			for _, rule := range ruleList {
+				ok, msg := rule(displayField, target.val)
+				if !ok {
+					if custom, exists := messages[pathExpr]; exists && custom != "" {
+						msg = strings.ReplaceAll(custom, ":attribute", displayField)
+					} else if custom, exists := messages[target.key]; exists && custom != "" {
+						msg = strings.ReplaceAll(custom, ":attribute", displayField)
+					}
+					errs[target.key] = msg
+					break
+				}
+			}
+		}
+	}
+	return errs
+}
+
+type ruleTarget struct {
+	key string
+	val string
+}
+
+func resolveRuleTargets(root reflect.Value, pathExpr string) []ruleTarget {
+	parts := strings.Split(pathExpr, ".")
+	var walk func(cur reflect.Value, idx int, prefix string) []ruleTarget
+	walk = func(cur reflect.Value, idx int, prefix string) []ruleTarget {
+		if cur.Kind() == reflect.Ptr {
+			if cur.IsNil() {
+				return []ruleTarget{{key: pathExpr, val: ""}}
+			}
+			cur = cur.Elem()
+		}
+		if idx == len(parts) {
+			return []ruleTarget{{key: prefix, val: fmt.Sprintf("%v", cur.Interface())}}
+		}
+		part := parts[idx]
+		if part == "*" && (cur.Kind() == reflect.Slice || cur.Kind() == reflect.Array) {
+			var out []ruleTarget
+			for i := 0; i < cur.Len(); i++ {
+				nextPrefix := fmt.Sprintf("%s.%d", prefix, i)
+				out = append(out, walk(cur.Index(i), idx+1, nextPrefix)...)
+			}
+			return out
+		}
+		if cur.Kind() != reflect.Struct {
+			return nil
+		}
+		fv := cur.FieldByName(part)
+		if !fv.IsValid() {
+			return []ruleTarget{{key: pathExpr, val: ""}}
+		}
+		nextPrefix := part
+		if prefix != "" {
+			nextPrefix = prefix + "." + part
+		}
+		return walk(fv, idx+1, nextPrefix)
+	}
+	return walk(root, 0, "")
+}

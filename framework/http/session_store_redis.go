@@ -20,12 +20,12 @@ package http
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/charledeon77/gostack-framework/framework/contract"
+	"github.com/charledeon77/gostack-framework/framework/foundation/codec"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -98,7 +98,7 @@ func (s *RedisSession) All() map[string]any {
 func (s *RedisSession) serialise() ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return json.Marshal(s.data)
+	return codec.MarshalTypedMap(s.data)
 }
 
 // RedisSessionStore implements contract.SessionStore using a Redis client.
@@ -147,8 +147,8 @@ func (store *RedisSessionStore) Load(id string) (contract.Session, error) {
 		return nil, fmt.Errorf("redis session store: load failed: %w", err)
 	}
 
-	var data map[string]any
-	if err := json.Unmarshal(payload, &data); err != nil {
+	data, err := codec.UnmarshalTypedMap(payload)
+	if err != nil {
 		return sess, nil
 	}
 

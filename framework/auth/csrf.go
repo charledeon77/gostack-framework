@@ -127,3 +127,18 @@ func GenerateCSRFToken() (string, error) {
 	}
 	return hex.EncodeToString(b), nil
 }
+
+// RotateCSRFToken replaces the session's CSRF token with a freshly generated
+// cryptographic token (PAR-14). Callers should invoke this on authentication
+// state transitions such as login to prevent pre-auth CSRF token fixation.
+func RotateCSRFToken(sess contract.Session) (string, error) {
+	if sess == nil {
+		return "", fmt.Errorf("csrf: cannot rotate token on nil session")
+	}
+	token, err := GenerateCSRFToken()
+	if err != nil {
+		return "", err
+	}
+	sess.Set("csrf_token", token)
+	return token, nil
+}

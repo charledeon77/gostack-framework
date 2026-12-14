@@ -34,6 +34,8 @@ package http
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"mime/multipart"
 	netHTTP "net/http"
@@ -42,6 +44,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/charledeon77/gostack-framework/framework/contract"
+	_ "modernc.org/sqlite"
 )
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -415,5 +420,88 @@ func TestValidateRequest_ContentTypes(t *testing.T) {
 	}
 	if recUnsupported.Code != netHTTP.StatusUnsupportedMediaType {
 		t.Fatalf("expected 415 for unsupported Content-Type, got %d", recUnsupported.Code)
+	}
+}
+
+type valTestDB struct{ db *sql.DB }
+
+func (d *valTestDB) Connect() error                                            { return nil }
+func (d *valTestDB) Query(q string, args ...any) (any, error)                  { return d.db.Query(q, args...) }
+func (d *valTestDB) QueryContext(ctx context.Context, q string, args ...any) (any, error) {
+	return d.db.QueryContext(ctx, q, args...)
+}
+func (d *valTestDB) Exec(q string, args ...any) error                  { _, err := d.db.Exec(q, args...); return err }
+func (d *valTestDB) ExecContext(ctx context.Context, q string, args ...any) error {
+	_, err := d.db.ExecContext(ctx, q, args...)
+	return err
+}
+func (d *valTestDB) BeginTx() (contract.Tx, error) { return nil, nil }
+func (d *valTestDB) Driver() string                { return "sqlite" }
+func (d *valTestDB) Close() error                  { return d.db.Close() }
+
+func TestRules_PAR18_ParityRulesAndConfig(t *testing.T) {
+	rawDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("sqlite open: %v", err)
+	}
+	defer rawDB.Close()
+	_, _ = rawDB.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT); INSERT INTO users (id, email) VALUES (1, 'taken@example.com');`)
+	db := &valTestDB{db: rawDB}
+
+	// 1. In and Confirmed
+	if ok, _ := In("admin", "member")("Role", "member"); !ok {
+		t.Error("In should accept 'member'")
+	}
+	if ok, _ := In("admin", "member")("Role", "guest"); ok {
+		t.Error("In should reject 'guest'")
+	}
+	if ok, _ := Confirmed("secret")("Password", "secret"); !ok {
+		t.Error("Confirmed should accept matching value")
+	}
+	if ok, _ := Confirmed("secret")("Password", "wrong"); ok {
+		t.Error("Confirmed should reject mismatched value")
+	}
+
+	// 2. Exists and IsUniqueExcept against real table
+	if ok, _ := Exists(db, "users", "email")("Email", "taken@example.com"); !ok {
+		t.Error("Exists should pass for existing email")
+	}
+	if ok, _ := Exists(db, "users", "email")("Email", "missing@example.com"); ok {
+		t.Error("Exists should fail for missing email")
+	}
+	if ok, _ := IsUniqueExcept(db, "users", "email", "id", 1)("Email", "taken@example.com"); !ok {
+		t.Error("IsUniqueExcept should allow same email on own record id=1")
+	}
+	if ok, _ := IsUniqueExcept(db, "users", "email", "id", 2)("Email", "taken@example.com"); ok {
+		t.Error("IsUniqueExcept should reject taken email for other record id=2")
+	}
+
+	// 3. Nested struct, slice wildcard, custom messages & :attribute substitution
+	type item struct{ Name string }
+	type addr struct{ City string }
+	type payload struct {
+		Address addr
+		Items   []item
+	}
+	p := payload{
+		Address: addr{City: ""},
+		Items:   []item{{Name: "ok"}, {Name: ""}},
+	}
+	errs := RulesWithConfig(&p, RuleSet{
+		"Address.City": {Required},
+		"Items.*.Name": {Required},
+	}, map[string]string{
+		"Address.City": "Please enter a valid :attribute",
+	}, map[string]string{
+		"Address.City": "delivery city",
+	})
+	if errs["Address.City"] != "Please enter a valid delivery city" {
+		t.Fatalf("unexpected custom message: %q", errs["Address.City"])
+	}
+	if errs["Items.1.Name"] == "" {
+		t.Fatal("expected wildcard slice error on Items.1.Name")
+	}
+	if _, exists := errs["Items.0.Name"]; exists {
+		t.Fatal("did not expect error on valid Items.0.Name")
 	}
 }

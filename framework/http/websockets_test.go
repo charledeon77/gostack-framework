@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -53,6 +54,34 @@ func TestHub_Broadcast(t *testing.T) {
 	if string(rx2) != string(msg) {
 		t.Errorf("Expected %q on ws2, got %q", msg, rx2)
 	}
+}
+
+func TestHub_PAR11_OriginAllowlist(t *testing.T) {
+	hub := NewHub()
+	hub.SetAllowedOrigins("https://trusted.example.com")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go hub.Run(ctx)
+
+	server := httptest.NewServer(hub.Handler())
+	defer server.Close()
+	wsURL := "ws" + server.URL[4:]
+
+	// 1. Foreign origin rejected with 403 without upgrading
+	reqBad := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	reqBad.Header.Set("Origin", "https://evil.example.com")
+	wBad := httptest.NewRecorder()
+	hub.Handler().ServeHTTP(wBad, reqBad)
+	if wBad.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign origin, got %d", wBad.Code)
+	}
+
+	// 2. Allowed origin upgrades cleanly
+	ws, err := websocket.Dial(wsURL, "", "https://trusted.example.com")
+	if err != nil {
+		t.Fatalf("expected allowed origin to upgrade, got: %v", err)
+	}
+	ws.Close()
 }
 
 func TestHub_ClientMessageDiscardedWithoutOnMessage(t *testing.T) {

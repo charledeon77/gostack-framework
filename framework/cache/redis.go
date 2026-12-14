@@ -19,11 +19,11 @@ package cache
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/charledeon77/gostack-framework/framework/contract"
+	"github.com/charledeon77/gostack-framework/framework/foundation/codec"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -91,17 +91,17 @@ func (r *RedisStore) Get(key string) (any, error) {
 		return nil, fmt.Errorf("redis: get %q failed: %w", key, err)
 	}
 
-	var result any
-	if err := json.Unmarshal(val, &result); err != nil {
+	result, err := codec.UnmarshalTyped(val)
+	if err != nil {
 		return nil, fmt.Errorf("redis: unmarshal %q failed: %w", key, err)
 	}
 	return result, nil
 }
 
-// Put stores a value in Redis, serialized as JSON, with an expiry TTL.
+// Put stores a value in Redis, serialized as type-preserving JSON, with an expiry TTL.
 // SEC-46: Uses a 5-second context timeout and returns any error encountered.
 func (r *RedisStore) Put(key string, val any, ttl time.Duration) error {
-	data, err := json.Marshal(val)
+	data, err := codec.MarshalTyped(val)
 	if err != nil {
 		return fmt.Errorf("redis: marshal %q failed: %w", key, err)
 	}

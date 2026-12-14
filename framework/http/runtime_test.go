@@ -677,4 +677,79 @@ func TestEngine_WithBodyLimit(t *testing.T) {
 	}
 }
 
+func TestEngine_SpeculationRulesEndpointAndHeader(t *testing.T) {
+	router := NewRouter()
+	router.Get("/", func(ctx *Context) {
+		ctx.Writer.WriteHeader(netHTTP.StatusOK)
+		_, _ = ctx.Writer.Write([]byte("<html><body>ok</body></html>"))
+	})
+	engine := NewEngine(router, nil)
+
+	// 1. Normal GET sets Speculation-Rules header alongside default CSP
+	recPage := httptest.NewRecorder()
+	engine.ServeHTTP(recPage, httptest.NewRequest("GET", "/", nil))
+	if recPage.Code != netHTTP.StatusOK {
+		t.Fatalf("expected 200, got %d", recPage.Code)
+	}
+	if got := recPage.Header().Get("Speculation-Rules"); got != `"/__gostack/speculationrules.json"` {
+		t.Fatalf("expected Speculation-Rules header, got %q", got)
+	}
+	if csp := recPage.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
+		t.Fatalf("expected default CSP header, got %q", csp)
+	}
+
+	// 2. Endpoint serves valid speculationrules+json with unsafe exclusions
+	recRules := httptest.NewRecorder()
+	engine.ServeHTTP(recRules, httptest.NewRequest("GET", "/__gostack/speculationrules.json", nil))
+	if recRules.Code != netHTTP.StatusOK {
+		t.Fatalf("expected 200 for speculationrules.json, got %d", recRules.Code)
+	}
+	if ct := recRules.Header().Get("Content-Type"); !strings.Contains(ct, "application/speculationrules+json") {
+		t.Fatalf("expected application/speculationrules+json, got %q", ct)
+	}
+	if !strings.Contains(recRules.Body.String(), "unsubscribe") {
+		t.Fatalf("expected unsafe action exclusions in speculationrules.json, got %s", recRules.Body.String())
+	}
+}
+
+func TestEngine_PAR10_HeadOptionsAndPathNormalization(t *testing.T) {
+	router := NewRouter()
+	router.Get("/admin", func(ctx *Context) {
+		ctx.Writer.Header().Set("X-Admin-Handler", "yes")
+		ctx.Writer.WriteHeader(netHTTP.StatusOK)
+		_, _ = ctx.Writer.Write([]byte("admin body"))
+	})
+	router.Post("/admin", func(ctx *Context) {
+		ctx.Writer.WriteHeader(netHTTP.StatusCreated)
+	})
+	engine := NewEngine(router, nil)
+
+	// 1. HEAD returns GET headers with empty body
+	wHead := httptest.NewRecorder()
+	engine.ServeHTTP(wHead, httptest.NewRequest(netHTTP.MethodHead, "/admin", nil))
+	if wHead.Code != netHTTP.StatusOK || wHead.Header().Get("X-Admin-Handler") != "yes" || wHead.Body.Len() != 0 {
+		t.Fatalf("HEAD /admin unexpected: code=%d header=%q body=%q", wHead.Code, wHead.Header().Get("X-Admin-Handler"), wHead.Body.String())
+	}
+
+	// 2. OPTIONS returns 204 with Allow listing GET, POST, OPTIONS
+	wOpt := httptest.NewRecorder()
+	engine.ServeHTTP(wOpt, httptest.NewRequest(netHTTP.MethodOptions, "/admin", nil))
+	if wOpt.Code != netHTTP.StatusNoContent {
+		t.Fatalf("expected 204 for OPTIONS /admin, got %d", wOpt.Code)
+	}
+	allow := wOpt.Header().Get("Allow")
+	if !strings.Contains(allow, "GET") || !strings.Contains(allow, "POST") || !strings.Contains(allow, "OPTIONS") {
+		t.Fatalf("expected Allow header to contain GET, POST, OPTIONS; got %q", allow)
+	}
+
+	// 3. //admin and /admin/ resolve consistently to /admin
+	for _, p := range []string{"//admin", "/admin/"} {
+		wNorm := httptest.NewRecorder()
+		engine.ServeHTTP(wNorm, httptest.NewRequest(netHTTP.MethodGet, p, nil))
+		if wNorm.Code != netHTTP.StatusOK || wNorm.Body.String() != "admin body" {
+			t.Fatalf("path %q: expected 200 'admin body', got %d %q", p, wNorm.Code, wNorm.Body.String())
+		}
+	}
+}
+
 

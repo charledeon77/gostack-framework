@@ -13,6 +13,7 @@ import (
 	netHTTP "net/http"
 	"net/url"
 	"os"
+	"path"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -28,6 +29,20 @@ func (m *multiBodyCloser) Close() error {
 		return m.closer.Close()
 	}
 	return nil
+}
+
+func normalizeRoutePath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	cleaned := path.Clean("/" + p)
+	if len(cleaned) > 1 {
+		cleaned = strings.TrimRight(cleaned, "/")
+	}
+	if cleaned == "" {
+		return "/"
+	}
+	return cleaned
 }
 
 func maxRequestBodySize() int64 {
@@ -100,6 +115,20 @@ func (e *Engine) ServeHTTP(w netHTTP.ResponseWriter, r *netHTTP.Request) {
 	// Automatic production security headers at engine level (SEC-12 / D44)
 	if !e.DisableSecurityHeaders {
 		ApplySecurityHeadersWithNonce(w, r, e.SecurityHeadersConfig, cspNonce)
+	}
+
+	// Serve Glide Speculation Rules via HTTP header + endpoint (CSP-safe without inline scripts)
+	if r.URL.Path == "/__gostack/speculationrules.json" && (r.Method == netHTTP.MethodGet || r.Method == netHTTP.MethodHead) {
+		w.Header().Set("Content-Type", "application/speculationrules+json")
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.WriteHeader(netHTTP.StatusOK)
+		if r.Method == netHTTP.MethodGet {
+			_, _ = w.Write([]byte(`{"prefetch":[{"where":{"and":[{"href_matches":"/*"},{"not":{"selector_matches":"[gs-ignore], [download], [href*=\"logout\"], [href*=\"signout\"], [href*=\"unsubscribe\"], [href*=\"verify\"], [href*=\"confirm\"], [href*=\"reset\"], [href*=\"delete\"], [href*=\"activate\"]"}}]},"eagerness":"moderate"}]}`))
+		}
+		return
+	}
+	if r.Method == netHTTP.MethodGet && w.Header().Get("Speculation-Rules") == "" {
+		w.Header().Set("Speculation-Rules", `"/__gostack/speculationrules.json"`)
 	}
 
 	// Enforce request body size limit (SEC-09 / D46), honoring per-route WithBodyLimit overrides.
@@ -275,10 +304,13 @@ func (e *Engine) ServeHTTP(w netHTTP.ResponseWriter, r *netHTTP.Request) {
 		}
 	}
 
+	// PAR-10: Normalize double slashes (//admin) and trailing slashes (/admin/) consistently.
+	reqPath := normalizeRoutePath(r.URL.Path)
+
 	// Support HEAD method: route to GET if no explicit HEAD handler, discard response body (SEC-05)
 	if r.Method == "HEAD" {
-		if _, hasHead := e.Router.GetRoutes()["HEAD "+r.URL.Path]; !hasHead {
-			if route, _ := e.Router.Match("HEAD", r.URL.Path); route == nil {
+		if _, hasHead := e.Router.GetRoutes()["HEAD "+reqPath]; !hasHead {
+			if route, _ := e.Router.Match("HEAD", reqPath); route == nil {
 				effectiveMethod = "GET"
 				effectiveWriter = &headResponseWriter{ResponseWriter: w}
 			}
@@ -286,7 +318,7 @@ func (e *Engine) ServeHTTP(w netHTTP.ResponseWriter, r *netHTTP.Request) {
 	}
 
 	routes := e.Router.GetRoutes()
-	key := effectiveMethod + " " + r.URL.Path
+	key := effectiveMethod + " " + reqPath
 
 	if handler, exists := routes[key]; exists {
 		ctx := &Context{
@@ -300,7 +332,7 @@ func (e *Engine) ServeHTTP(w netHTTP.ResponseWriter, r *netHTTP.Request) {
 	}
 
 	// Try dynamic/parameterized routing match
-	if route, params := e.Router.Match(effectiveMethod, r.URL.Path); route != nil {
+	if route, params := e.Router.Match(effectiveMethod, reqPath); route != nil {
 		ctx := &Context{
 			Writer:  effectiveWriter,
 			Request: r,
@@ -313,7 +345,7 @@ func (e *Engine) ServeHTTP(w netHTTP.ResponseWriter, r *netHTTP.Request) {
 	}
 
 	// Collect all allowed methods for this path (static and dynamic) (SEC-05)
-	allowed := e.Router.AllowedMethods(r.URL.Path)
+	allowed := e.Router.AllowedMethods(reqPath)
 
 	// Automatic OPTIONS handling (SEC-05)
 	if r.Method == "OPTIONS" {

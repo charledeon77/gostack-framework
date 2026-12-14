@@ -3,7 +3,7 @@ package foundation
 import "runtime/debug"
 
 // Version is the fallback semantic release tag of the GoStack framework.
-const Version = "v1.0.33"
+const Version = "v1.0.34"
 
 // GetVersion returns the real-time version from Go module build information
 // (embedded automatically by `go build` or `go install`). If the module info is unavailable,

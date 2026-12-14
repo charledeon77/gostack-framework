@@ -26,11 +26,15 @@ package mail
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/charledeon77/gostack-framework/framework/worker/queue"
 )
 
 func startMockSMTPServer(t *testing.T) (string, int, func()) {
@@ -278,5 +282,81 @@ func TestMailer_BuildRaw_RejectsCRLF(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected BuildRaw to reject CRLF in subject, got nil")
+	}
+}
+
+func TestDX04_HeadersTemplateAndQueuedRetry(t *testing.T) {
+	mailer := NewMailer(Config{
+		Host:        "smtp.gostack.dev",
+		FromAddress: "noreply@gostack.dev",
+		FromName:    "GoStack",
+	})
+
+	// 1. Date + unique Message-ID headers
+	raw1, err := mailer.BuildRaw(Message{To: []string{"u@example.com"}, Subject: "Hello", Body: "Body"})
+	if err != nil {
+		t.Fatalf("BuildRaw 1 failed: %v", err)
+	}
+	raw2, err := mailer.BuildRaw(Message{To: []string{"u@example.com"}, Subject: "Hello", Body: "Body"})
+	if err != nil {
+		t.Fatalf("BuildRaw 2 failed: %v", err)
+	}
+	if !strings.Contains(string(raw1), "\r\nDate: ") || !strings.Contains(string(raw1), "\r\nMessage-ID: <") {
+		t.Fatalf("expected Date and Message-ID headers, got:\n%s", string(raw1))
+	}
+	if string(raw1) == string(raw2) {
+		t.Fatal("expected unique Message-ID per message")
+	}
+
+	// 2. HTML Template rendering (XSS-safe html/template)
+	var sentMsg Message
+	mailer.sendHook = func(msg Message) error {
+		sentMsg = msg
+		return nil
+	}
+	err = mailer.SendTemplate(
+		[]string{"u@example.com"},
+		"Welcome",
+		`<h1>Hello {{.Name}}</h1>`,
+		map[string]any{"Name": "<Alice>"},
+	)
+	if err != nil {
+		t.Fatalf("SendTemplate failed: %v", err)
+	}
+	if !strings.Contains(sentMsg.HTMLBody, "&lt;Alice&gt;") {
+		t.Fatalf("expected escaped HTML template output, got %q", sentMsg.HTMLBody)
+	}
+
+	// 3. Queue-backed mail job retries on transport failure and succeeds on retry
+	var attempts int32
+	done := make(chan struct{})
+	mailer.sendHook = func(msg Message) error {
+		n := atomic.AddInt32(&attempts, 1)
+		if n == 1 {
+			return fmt.Errorf("transient SMTP failure")
+		}
+		close(done)
+		return nil
+	}
+
+	q := queue.NewMemoryQueue(16)
+	q.StartWorkers(1)
+	defer q.Close()
+
+	if err := mailer.QueueSend(q, Message{
+		To:      []string{"retry@example.com"},
+		Subject: "Queued",
+		Body:    "Hello",
+	}, 3); err != nil {
+		t.Fatalf("QueueSend failed: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for queued mail retry; attempts=%d", atomic.LoadInt32(&attempts))
+	}
+	if got := atomic.LoadInt32(&attempts); got != 2 {
+		t.Fatalf("expected 2 attempts (1 failure + 1 retry), got %d", got)
 	}
 }

@@ -1,7 +1,9 @@
 package admin
 
 import (
+	"bytes"
 	"database/sql"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -282,6 +284,75 @@ func TestAdmin_D48_CustomPrefixAndPublicAsset(t *testing.T) {
 	}
 	if strings.Contains(body, `href="/admin`) || strings.Contains(body, `action="/admin`) {
 		t.Fatalf("expected dashboard HTML mounted at /backoffice to contain zero hardcoded /admin URLs, got:\n%s", body)
+	}
+}
+
+type secretAuditModel struct {
+	ID   int    `db:"id"`
+	Name string `db:"name"`
+}
+
+func (m *secretAuditModel) TableName() string {
+	return "secret_audit_table"
+}
+
+func TestAdminController_SEC25_NoRawErrorLeakAndRefID(t *testing.T) {
+	os.Setenv("APP_ENV", "local")
+	defer os.Unsetenv("APP_ENV")
+
+	db := openTestAdminDB(t)
+	defer db.Close()
+
+	// Register a model whose table ("secret_audit_table") intentionally does NOT exist in SQLite
+	Register(&secretAuditModel{})
+
+	var logBuf bytes.Buffer
+	oldLog := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(oldLog)
+
+	oldGuard := AuthGuard
+	AuthGuard = func(next http.Handler) http.Handler { return next }
+	defer func() { AuthGuard = oldGuard }()
+
+	mux := http.NewServeMux()
+	if err := Mount(mux, db, "/admin"); err != nil {
+		t.Fatalf("Mount failed: %v", err)
+	}
+
+	// 1. List query failure returns 500 with ref ID, zero table name or driver error in body
+	reqList := httptest.NewRequest("GET", "/admin/secretauditmodel", nil)
+	wList := httptest.NewRecorder()
+	mux.ServeHTTP(wList, reqList)
+	if wList.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on missing table list, got %d", wList.Code)
+	}
+	listBody := wList.Body.String()
+	if strings.Contains(listBody, "secret_audit_table") || strings.Contains(listBody, "no such table") {
+		t.Fatalf("SEC-25 leak: response body exposed schema/driver details: %q", listBody)
+	}
+	if !strings.Contains(listBody, "ref:") {
+		t.Fatalf("expected reference ID in 500 response, got %q", listBody)
+	}
+
+	// 2. Delete failure returns 500 (no redirect) with ref ID and zero schema leak
+	reqDel := httptest.NewRequest("POST", "/admin/secretauditmodel/1/delete", strings.NewReader("_csrf=valid"))
+	reqDel.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqDel.AddCookie(&http.Cookie{Name: adminCSRFCookieName, Value: "valid"})
+	wDel := httptest.NewRecorder()
+	mux.ServeHTTP(wDel, reqDel)
+	if wDel.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on failed delete (no redirect), got %d", wDel.Code)
+	}
+	if loc := wDel.Header().Get("Location"); loc != "" {
+		t.Fatalf("expected no Location redirect on failed delete, got %q", loc)
+	}
+	delBody := wDel.Body.String()
+	if strings.Contains(delBody, "secret_audit_table") || strings.Contains(delBody, "no such table") {
+		t.Fatalf("SEC-25 leak: delete response exposed schema/driver details: %q", delBody)
+	}
+	if !strings.Contains(logBuf.String(), "ref=") {
+		t.Fatalf("expected matching ref= in server log, got %q", logBuf.String())
 	}
 }
 

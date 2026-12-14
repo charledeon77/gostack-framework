@@ -2,13 +2,15 @@ package http
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
-	"golang.org/x/net/websocket"
 	"github.com/charledeon77/gostack-framework/framework/foundation/safego"
+	"golang.org/x/net/websocket"
 )
 
 /*
@@ -164,11 +166,34 @@ type Hub struct {
 	// Room name → set of connections currently in that room.
 	rooms map[string]map[*Connection]bool
 
-	broadcast  chan []byte
-	register   chan *Connection
-	unregister chan *Connection
-	OnMessage  func(conn *Connection, msg []byte)
-	mu         sync.RWMutex
+	broadcast      chan []byte
+	register       chan *Connection
+	unregister     chan *Connection
+	OnMessage      func(conn *Connection, msg []byte)
+	AllowedOrigins []string
+	mu             sync.RWMutex
+}
+
+// SetAllowedOrigins configures the WebSocket handshake origin allowlist (PAR-11).
+func (h *Hub) SetAllowedOrigins(origins ...string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.AllowedOrigins = append([]string(nil), origins...)
+}
+
+func (h *Hub) isOriginAllowed(origin string) bool {
+	h.mu.RLock()
+	allowed := h.AllowedOrigins
+	h.mu.RUnlock()
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, o := range allowed {
+		if o == "*" || strings.EqualFold(strings.TrimSpace(o), strings.TrimSpace(origin)) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewHub creates a new Hub instance ready to run.
@@ -314,15 +339,34 @@ func (h *Hub) Handler() http.Handler {
 //	    hub.HandlerForUser(userID).ServeHTTP(ctx.Writer, ctx.Request)
 //	})
 func (h *Hub) HandlerForUser(userID string) http.Handler {
-	return websocket.Handler(func(ws *websocket.Conn) {
-		conn := &Connection{
-			ws:     ws,
-			hub:    h,
-			send:   make(chan []byte, 256),
-			UserID: userID,
+	wsServer := websocket.Server{
+		Handshake: func(cfg *websocket.Config, req *http.Request) error {
+			origin := req.Header.Get("Origin")
+			if !h.isOriginAllowed(origin) {
+				log.Printf("[GowSocket] Rejected WebSocket upgrade from untrusted origin %q", origin)
+				return errors.New("websocket: origin not allowed")
+			}
+			return nil
+		},
+		Handler: func(ws *websocket.Conn) {
+			conn := &Connection{
+				ws:     ws,
+				hub:    h,
+				send:   make(chan []byte, 256),
+				UserID: userID,
+			}
+			h.register <- conn
+			safego.Go("ws-write-pump", conn.Write)
+			conn.Read()
+		},
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if !h.isOriginAllowed(origin) {
+			log.Printf("[GowSocket] Rejected WebSocket handshake from untrusted origin %q", origin)
+			http.Error(w, "403 Forbidden: Origin not allowed", http.StatusForbidden)
+			return
 		}
-		h.register <- conn
-		safego.Go("ws-write-pump", conn.Write)
-		conn.Read()
+		wsServer.ServeHTTP(w, r)
 	})
 }

@@ -194,6 +194,10 @@ func (g *SessionGuard) Login(w http.ResponseWriter, r *http.Request, user contra
 	}
 
 	targetSess.Set(g.sessionKey, user.GetID())
+	// PAR-14: Rotate CSRF token on login to prevent pre-auth CSRF token fixation.
+	if _, csrfErr := RotateCSRFToken(targetSess); csrfErr != nil {
+		return csrfErr
+	}
 	// B3: Save session state FIRST before emitting cookie to avoid orphaned browser cookies on save failure
 	if saveErr := store.Save(targetSess); saveErr != nil {
 		return saveErr
@@ -214,6 +218,12 @@ func (g *SessionGuard) Login(w http.ResponseWriter, r *http.Request, user contra
 	return nil
 }
 
+// CredentialRehasher is an optional interface a UserProvider may implement to
+// transparently upgrade legacy password hashes (e.g., bcrypt cost < 12) on login (PAR-15).
+type CredentialRehasher interface {
+	RehashPasswordIfNeeded(user contract.Authenticatable, plainPassword string) error
+}
+
 // Attempt validates credentials against the provider and logs the user in if correct.
 func (g *SessionGuard) Attempt(w http.ResponseWriter, r *http.Request, credentials map[string]any) error {
 	user, err := g.provider.RetrieveByCredentials(credentials)
@@ -222,6 +232,11 @@ func (g *SessionGuard) Attempt(w http.ResponseWriter, r *http.Request, credentia
 	}
 	if !g.provider.ValidateCredentials(user, credentials) {
 		return ErrInvalidCredentials
+	}
+	if rehasher, ok := g.provider.(CredentialRehasher); ok {
+		if plain, ok := credentials["password"].(string); ok && plain != "" {
+			_ = rehasher.RehashPasswordIfNeeded(user, plain)
+		}
 	}
 	return g.Login(w, r, user)
 }
